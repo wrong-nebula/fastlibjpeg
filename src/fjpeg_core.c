@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "fjpeg_internal.h"
 
 #include <stdlib.h>
@@ -129,14 +132,16 @@ const uint8_t fjpeg_val_ac_chroma[162] = {
 static int cpu_has_avx2(void) {
     unsigned int eax, ebx, ecx, edx;
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
-    /* OSXSAVE + AVX */
-    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return 0;
+    /* OSXSAVE (27) + AVX (28) + FMA (12) + MOVBE (22) */
+    uint32_t need1 = (1u << 27) | (1u << 28) | (1u << 12) | (1u << 22);
+    if ((ecx & need1) != need1) return 0;
     unsigned int xcr0_lo, xcr0_hi;
     __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
     if ((xcr0_lo & 0x6u) != 0x6u) return 0;
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
     /* AVX2 (bit 5) + BMI1 (bit 3) + BMI2 (bit 8) */
-    return (ebx & (1u << 5)) != 0;
+    uint32_t need7 = (1u << 5) | (1u << 3) | (1u << 8);
+    return (ebx & need7) == need7;
 }
 
 static int cpu_has_avx512(void) {
@@ -281,6 +286,16 @@ static void init_one_quant(fjpeg_quant_t *qt, const uint8_t basic[64], int scale
         qt->neg_shift[i]  = (int16_t)(-(int)sh);
         qt->s15_recip[i]  = (int16_t)recip_s15;
         qt->s15_nshift[i] = (int16_t)(-sh_s15);
+    }
+    for (int r = 0; r < 8; r++) {
+        for (int c = 0; c < 8; c++) {
+            qt->corr_256[r][c]      = qt->corr[r * 8 + c];
+            qt->corr_256[r][c + 8]  = qt->corr[r * 8 + c];
+            qt->recip_256[r][c]     = qt->recip[r * 8 + c];
+            qt->recip_256[r][c + 8] = qt->recip[r * 8 + c];
+            qt->scale_256[r][c]     = qt->scale[r * 8 + c];
+            qt->scale_256[r][c + 8] = qt->scale[r * 8 + c];
+        }
     }
     uint16_t min_bot = 65535;
     for (int k = 32; k < 64; k++) {
@@ -466,9 +481,10 @@ void fjpeg_default_params(fjpeg_params_t *p) {
 }
 
 fjpeg_ctx_t *fjpeg_ctx_create(void) {
-    fjpeg_ctx_t *ctx = (fjpeg_ctx_t *)calloc(1, sizeof(fjpeg_ctx_t));
-    if (!ctx) return NULL;
-    /* 16 KB raw scratch fits comfortably inside L1D cache on M1 (64KB) and Zen2/Xeon (32KB)! */
+    fjpeg_ctx_t *ctx = NULL;
+    if (posix_memalign((void **)&ctx, 64, sizeof(fjpeg_ctx_t)) != 0 || !ctx) return NULL;
+    memset(ctx, 0, sizeof(fjpeg_ctx_t));
+    /* 16 KB raw scratch fits comfortably inside L1D cache on M1 (128KB) and Zen2/Xeon (32KB)! */
     ctx->raw_cap = 16384;
     if (posix_memalign((void **)&ctx->raw_buf, 64, ctx->raw_cap + 64) != 0) {
         free(ctx);

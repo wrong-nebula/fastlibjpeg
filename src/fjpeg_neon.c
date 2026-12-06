@@ -376,12 +376,10 @@ static const uint8_t rgb_deint_g[16] = { 1, 4, 7,10,13,16,19,22,25,28,31,34,37,4
 static const uint8_t rgb_deint_b[16] = { 2, 5, 8,11,14,17,20,23,26,29,32,35,38,41,44,47 };
 
 /*
- * Exact 4-mul RGB -> (Y - 128, -Cb, -Cr) using exact integer rounding identity:
- *   floor((X + 32767) / 65536) == -floor((-X + 32768) / 65536) == -vrshrn_n_s32(-X, 16)
- * Thus:
- *   -Cb = vrshrn_n_s32(11059*(R-G) - 32768*(B-G), 16)  (vmull + vqdmlsl, ZERO c32767 reg, ZERO movs!)
- *   -Cr = vrshrn_n_s32( 5329*(B-G) - 32768*(R-G), 16)
- * For 4:2:0 and 4:2:2, downsampling uses (bias - (-sum)) >> shift -> ZERO extra negations!
+ * Exact 16-pixel RGB -> (Y - 128, -Cb, -Cr) using proven 16.7M-pixel exact identities:
+ *   Y - 128 = ((19595*RG + 7471*BG + 32768) >> 16) + (G - 128)
+ *   -Cb     = (sqdmulh(RG, 11059) - BG + 1) >> 1    [3 NEON ops for 8 px! ZERO 32-bit!]
+ *   -Cr     = (sqdmulh(BG,  5329) - RG + 1) >> 1    [3 NEON ops for 8 px! ZERO 32-bit!]
  */
 FJPEG_INLINE void neon_rgb16_to_yncc_4mul(
     uint8x16_t r16, uint8x16_t g16, uint8x16_t b16,
@@ -398,15 +396,9 @@ FJPEG_INLINE void neon_rgb16_to_yncc_4mul(
 
         int32x4_t y0 = vmlal_laneq_s16(vmull_laneq_s16(rgl, vc, 0), bgl, vc, 1);
         int32x4_t y1 = vmlal_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 0), bg, vc, 1);
-        *y_lo = vaddq_s16(vrshrn_high_n_s32(vrshrn_n_s32(y0, 16), y1, 16), gm);
-
-        int32x4_t cb0 = vqdmlsl_laneq_s16(vmull_laneq_s16(rgl, vc, 2), bgl, vc, 4);
-        int32x4_t cb1 = vqdmlsl_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 2), bg, vc, 4);
-        *ncb_lo = vrshrn_high_n_s32(vrshrn_n_s32(cb0, 16), cb1, 16);
-
-        int32x4_t cr0 = vqdmlsl_laneq_s16(vmull_laneq_s16(bgl, vc, 3), rgl, vc, 4);
-        int32x4_t cr1 = vqdmlsl_high_laneq_s16(vmull_high_laneq_s16(bg, vc, 3), rg, vc, 4);
-        *ncr_lo = vrshrn_high_n_s32(vrshrn_n_s32(cr0, 16), cr1, 16);
+        *y_lo   = vaddq_s16(vrshrn_high_n_s32(vrshrn_n_s32(y0, 16), y1, 16), gm);
+        *ncb_lo = vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(rg, vc, 2), bg), 1);
+        *ncr_lo = vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(bg, vc, 3), rg), 1);
     }
     {
         int16x8_t rg = vreinterpretq_s16_u16(vsubl_high_u8(r16, g16));
@@ -416,15 +408,9 @@ FJPEG_INLINE void neon_rgb16_to_yncc_4mul(
 
         int32x4_t y0 = vmlal_laneq_s16(vmull_laneq_s16(rgl, vc, 0), bgl, vc, 1);
         int32x4_t y1 = vmlal_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 0), bg, vc, 1);
-        *y_hi = vaddq_s16(vrshrn_high_n_s32(vrshrn_n_s32(y0, 16), y1, 16), gm);
-
-        int32x4_t cb0 = vqdmlsl_laneq_s16(vmull_laneq_s16(rgl, vc, 2), bgl, vc, 4);
-        int32x4_t cb1 = vqdmlsl_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 2), bg, vc, 4);
-        *ncb_hi = vrshrn_high_n_s32(vrshrn_n_s32(cb0, 16), cb1, 16);
-
-        int32x4_t cr0 = vqdmlsl_laneq_s16(vmull_laneq_s16(bgl, vc, 3), rgl, vc, 4);
-        int32x4_t cr1 = vqdmlsl_high_laneq_s16(vmull_high_laneq_s16(bg, vc, 3), rg, vc, 4);
-        *ncr_hi = vrshrn_high_n_s32(vrshrn_n_s32(cr0, 16), cr1, 16);
+        *y_hi   = vaddq_s16(vrshrn_high_n_s32(vrshrn_n_s32(y0, 16), y1, 16), gm);
+        *ncb_hi = vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(rg, vc, 2), bg), 1);
+        *ncr_hi = vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(bg, vc, 3), rg), 1);
     }
 }
 
@@ -566,12 +552,8 @@ static FJPEG_NOINLINE void neon_color_batch_444(
             int32x4_t ylo = vmlal_laneq_s16(vmull_laneq_s16(rgl, vc, 0), bgl, vc, 1);
             int32x4_t yhi = vmlal_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 0), bg, vc, 1);
             vst1q_s16(y0 + r * 8, vaddq_s16(vrshrn_high_n_s32(vrshrn_n_s32(ylo, 16), yhi, 16), gm));
-            int32x4_t cb0v = vqdmlsl_laneq_s16(vmull_laneq_s16(rgl, vc, 2), bgl, vc, 4);
-            int32x4_t cb1v = vqdmlsl_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 2), bg, vc, 4);
-            vst1q_s16(cb0 + r * 8, vnegq_s16(vrshrn_high_n_s32(vrshrn_n_s32(cb0v, 16), cb1v, 16)));
-            int32x4_t cr0v = vqdmlsl_laneq_s16(vmull_laneq_s16(bgl, vc, 3), rgl, vc, 4);
-            int32x4_t cr1v = vqdmlsl_high_laneq_s16(vmull_high_laneq_s16(bg, vc, 3), rg, vc, 4);
-            vst1q_s16(cr0 + r * 8, vnegq_s16(vrshrn_high_n_s32(vrshrn_n_s32(cr0v, 16), cr1v, 16)));
+            vst1q_s16(cb0 + r * 8, vnegq_s16(vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(rg, vc, 2), bg), 1)));
+            vst1q_s16(cr0 + r * 8, vnegq_s16(vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(bg, vc, 3), rg), 1)));
         }
     }
 }

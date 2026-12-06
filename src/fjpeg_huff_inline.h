@@ -105,17 +105,16 @@ FJPEG_INLINE void fjpeg_huff_encode_block_inline(
     ac_mask &= ac_mask - 1;
     int next_exp = idx0 + 1;
     {
-        int v0 = ac_zz[idx0];
-        uint32_t voff0 = (uint32_t)(v0 + 64);
+        uint32_t voff0 = (uint32_t)(ac_zz[idx0] + 64);
         if (FJPEG_LIKELY((((uint32_t)idx0 >> 4) | (voff0 >> 7)) == 0)) {
             BWB_PUT_PACKED(bitbuf, bits, ac_lut[((uint32_t)idx0 << 7) | voff0]);
             BWB_FLUSH(bitbuf, bits, raw_ptr);
         } else {
-            BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, idx0, v0, h_ac);
+            BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, idx0, (int)voff0 - 64, h_ac);
         }
     }
 
-    /* Parallel 2-symbol loop: ZERO mid-loop exit branch, next_exp eliminates mvn+add! */
+    /* Parallel 2-symbol loop: ZERO mid-loop exit branch, ZERO x86_64 GPR spills! */
     uint64_t m1 = ac_mask & (ac_mask - 1);
     while (m1) {
         int i0 = __builtin_ctzll(ac_mask);
@@ -127,10 +126,8 @@ FJPEG_INLINE void fjpeg_huff_encode_block_inline(
         uint32_t r1 = (uint32_t)(i1 - i0 - 1);
         next_exp = i1 + 1;
 
-        int a0 = ac_zz[i0];
-        int a1 = ac_zz[i1];
-        uint32_t vo0 = (uint32_t)(a0 + 64);
-        uint32_t vo1 = (uint32_t)(a1 + 64);
+        uint32_t vo0 = (uint32_t)(ac_zz[i0] + 64);
+        uint32_t vo1 = (uint32_t)(ac_zz[i1] + 64);
 
         if (FJPEG_LIKELY((((r0 | r1) >> 4) | ((vo0 | vo1) >> 7)) == 0)) {
             uint64_t e0 = ac_lut[(r0 << 7) | vo0];
@@ -146,13 +143,13 @@ FJPEG_INLINE void fjpeg_huff_encode_block_inline(
             if (((r0 >> 4) | (vo0 >> 7)) == 0) {
                 BWB_PUT_PACKED(bitbuf, bits, ac_lut[(r0 << 7) | vo0]);
             } else {
-                BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, (int)r0, a0, h_ac);
+                BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, (int)r0, (int)vo0 - 64, h_ac);
             }
             if (((r1 >> 4) | (vo1 >> 7)) == 0) {
                 BWB_PUT_PACKED(bitbuf, bits, ac_lut[(r1 << 7) | vo1]);
                 BWB_FLUSH(bitbuf, bits, raw_ptr);
             } else {
-                BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, (int)r1, a1, h_ac);
+                BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, (int)r1, (int)vo1 - 64, h_ac);
             }
         }
     }
@@ -162,8 +159,7 @@ FJPEG_INLINE void fjpeg_huff_encode_block_inline(
         int i0 = __builtin_ctzll(ac_mask);
         uint32_t r0 = (uint32_t)(i0 - next_exp);
         next_exp = i0 + 1;
-        int a0 = ac_zz[i0];
-        uint32_t vo0 = (uint32_t)(a0 + 64);
+        uint32_t vo0 = (uint32_t)(ac_zz[i0] + 64);
         if (FJPEG_LIKELY(((r0 >> 4) | (vo0 >> 7)) == 0)) {
             BWB_PUT_PACKED(bitbuf, bits, ac_lut[(r0 << 7) | vo0]);
             if (next_exp < 63) {
@@ -171,7 +167,7 @@ FJPEG_INLINE void fjpeg_huff_encode_block_inline(
             }
             BWB_FLUSH(bitbuf, bits, raw_ptr);
         } else {
-            BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, (int)r0, a0, h_ac);
+            BWB_EMIT_AC_SLOW(bitbuf, bits, raw_ptr, (int)r0, (int)vo0 - 64, h_ac);
             if (next_exp < 63) {
                 BWB_PUT_PACKED(bitbuf, bits, h_ac->eob_packed);
                 BWB_FLUSH(bitbuf, bits, raw_ptr);
