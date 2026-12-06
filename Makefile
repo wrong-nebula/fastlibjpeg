@@ -48,16 +48,16 @@ build:
 build/fjpeg_core.o: src/fjpeg_core.c include/fjpeg.h src/fjpeg_internal.h | build
 	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) -c $< -o $@
 
-build/fjpeg_huff.o: src/fjpeg_huff.c include/fjpeg.h src/fjpeg_internal.h | build
+build/fjpeg_huff.o: src/fjpeg_huff.c include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h | build
 	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) -c $< -o $@
 
-build/fjpeg_neon.o: src/fjpeg_neon.c include/fjpeg.h src/fjpeg_internal.h | build
+build/fjpeg_neon.o: src/fjpeg_neon.c include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h | build
 	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) -c $< -o $@
 
-build/fjpeg_avx2.o: src/fjpeg_avx2.c include/fjpeg.h src/fjpeg_internal.h | build
+build/fjpeg_avx2.o: src/fjpeg_avx2.c include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h | build
 	$(CC) $(CFLAGS_BASE) -mavx2 -mbmi -mbmi2 -mfma -c $< -o $@
 
-build/fjpeg_avx512.o: src/fjpeg_avx512.c include/fjpeg.h src/fjpeg_internal.h | build
+build/fjpeg_avx512.o: src/fjpeg_avx512.c include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h | build
 	$(CC) $(CFLAGS_BASE) -mavx512f -mavx512bw -mavx512vl -mbmi -mbmi2 -mfma -c $< -o $@
 
 build/bench_jpeg: bench/bench_jpeg.c $(LIB_OBJS) | build

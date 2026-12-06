@@ -1,0 +1,5 @@
+build/
+*.o
+*.jpg
+.DS_Store
+.auto/

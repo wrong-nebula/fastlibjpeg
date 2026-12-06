@@ -282,6 +282,11 @@ static void init_one_quant(fjpeg_quant_t *qt, const uint8_t basic[64], int scale
         qt->s15_recip[i]  = (int16_t)recip_s15;
         qt->s15_nshift[i] = (int16_t)(-sh_s15);
     }
+    uint16_t min_bot = 65535;
+    for (int k = 32; k < 64; k++) {
+        if (qt->corr[k] < min_bot) min_bot = qt->corr[k];
+    }
+    qt->min_bot_corr = min_bot;
     for (int k = 0; k < 64; k++) {
         int ni = fjpeg_zigzag_to_natural[k];
         qt->qval_zz[k]      = qt->qval[ni];
@@ -341,10 +346,10 @@ void fjpeg_build_huff_table(fjpeg_huff_t *ht, const uint8_t bits[17], const uint
         }
     }
 
-    /* Populate AC fast LUT for run in [0..15], val in [-31..+31] (index = run*64 + val + 32) */
+    /* Populate AC fast LUT for run in [0..15], val in [-64..+63] (index = run*128 + val + 64) */
     memset(ht->ac_lut, 0, sizeof(ht->ac_lut));
     for (int run = 0; run < 16; run++) {
-        for (int val = -31; val <= 31; val++) {
+        for (int val = -64; val <= 63; val++) {
             if (val == 0) continue;
             int av = val < 0 ? -val : val;
             int nbits = fjpeg_nbits_nonzero((uint32_t)av);
@@ -353,7 +358,7 @@ void fjpeg_build_huff_table(fjpeg_huff_t *ht, const uint8_t bits[17], const uint
             uint32_t hlen = ht->ehufsi[sym];
             if (hlen > 0) {
                 uint32_t combined = (ht->ehufco[sym] << nbits) | extra;
-                ht->ac_lut[(run << 6) + val + 32] = (combined << 5) | (hlen + (uint32_t)nbits);
+                ht->ac_lut[(run << 7) + val + 64] = (combined << 5) | (hlen + (uint32_t)nbits);
             }
         }
     }

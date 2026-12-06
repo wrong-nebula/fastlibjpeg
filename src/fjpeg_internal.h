@@ -62,6 +62,10 @@ typedef struct {
     FJPEG_ALIGN(64) uint16_t shift_zz[64];
     FJPEG_ALIGN(64) uint16_t scale_zz[64];
     FJPEG_ALIGN(64) int16_t  neg_shift_zz[64];
+    /* Minimum corr (= 4*q) across rows 4..7 (indices 32..63):
+     * If max(|r4..r7|) < min_bot_corr, all 32 coeffs in rows 4..7 quantize to exact 0!
+     */
+    uint16_t min_bot_corr;
 } fjpeg_quant_t;
 
 /*
@@ -93,8 +97,8 @@ typedef struct {
     uint32_t eob_packed;
     uint32_t zrl_packed;
     /* Direct combined LUTs */
-    FJPEG_ALIGN(64) uint32_t dc_lut[512];       /* for DC diff in [-255..+255], offset +256 */
-    FJPEG_ALIGN(64) uint32_t ac_lut[16 * 64];   /* for run 0..15, val in [-31..+31], offset +32 */
+    FJPEG_ALIGN(64) uint32_t dc_lut[512];        /* for DC diff in [-255..+255], offset +256 */
+    FJPEG_ALIGN(64) uint32_t ac_lut[16 * 128];   /* for run 0..15, val in [-64..+63], offset +64 */
 } fjpeg_huff_t;
 
 /*
