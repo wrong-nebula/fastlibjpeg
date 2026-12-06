@@ -56,10 +56,13 @@ typedef struct {
     FJPEG_ALIGN(64) int16_t  neg_shift[64]; /* -(int16_t)shift for NEON vshlq_u16 (natural order) */
     FJPEG_ALIGN(64) int16_t  s15_recip[64]; /* signed Q15 recip for NEON vqdmulhq_s16 (natural) */
     FJPEG_ALIGN(64) int16_t  s15_nshift[64];/* -(shift + 1) for NEON vqdmulhq_s16 (natural) */
-    /* Pre-duplicated 256-bit rows [r0..r7 | r0..r7] for zero-spill AVX2 2-block quant */
+    /* Pre-duplicated 256-bit & 512-bit rows for zero-spill AVX2 (2-blk) & AVX-512 (4-blk) quant */
     FJPEG_ALIGN(64) uint16_t corr_256[8][16];
     FJPEG_ALIGN(64) uint16_t recip_256[8][16];
     FJPEG_ALIGN(64) uint16_t scale_256[8][16];
+    FJPEG_ALIGN(64) uint16_t corr_512[8][32];
+    FJPEG_ALIGN(64) uint16_t recip_512[8][32];
+    FJPEG_ALIGN(64) uint16_t shift_512[8][32];
     /* Zigzag-ordered variants for kernels that permute before quant or quant directly */
     FJPEG_ALIGN(64) uint16_t corr_zz[64];
     FJPEG_ALIGN(64) uint16_t recip_zz[64];

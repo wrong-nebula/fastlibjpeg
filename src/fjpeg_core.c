@@ -147,15 +147,16 @@ static int cpu_has_avx2(void) {
 static int cpu_has_avx512(void) {
     unsigned int eax, ebx, ecx, edx;
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
-    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return 0;
+    uint32_t need1 = (1u << 27) | (1u << 28) | (1u << 12) | (1u << 22);
+    if ((ecx & need1) != need1) return 0;
     unsigned int xcr0_lo, xcr0_hi;
     __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
     /* XMM, YMM, opmask, ZMM_Hi256, Hi16_ZMM */
     if ((xcr0_lo & 0xE6u) != 0xE6u) return 0;
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
-    /* AVX512F (16) + AVX512BW (30) + AVX512VL (31) */
-    uint32_t need = (1u << 16) | (1u << 30) | (1u << 31);
-    return (ebx & need) == need;
+    /* AVX512F (16) + AVX512BW (30) + AVX512VL (31) + BMI1 (3) + BMI2 (8) */
+    uint32_t need7 = (1u << 16) | (1u << 30) | (1u << 31) | (1u << 3) | (1u << 8);
+    return (ebx & need7) == need7;
 }
 #endif
 
@@ -289,12 +290,18 @@ static void init_one_quant(fjpeg_quant_t *qt, const uint8_t basic[64], int scale
     }
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
-            qt->corr_256[r][c]      = qt->corr[r * 8 + c];
-            qt->corr_256[r][c + 8]  = qt->corr[r * 8 + c];
-            qt->recip_256[r][c]     = qt->recip[r * 8 + c];
-            qt->recip_256[r][c + 8] = qt->recip[r * 8 + c];
-            qt->scale_256[r][c]     = qt->scale[r * 8 + c];
-            qt->scale_256[r][c + 8] = qt->scale[r * 8 + c];
+            uint16_t co = qt->corr[r * 8 + c];
+            uint16_t re = qt->recip[r * 8 + c];
+            uint16_t sc = qt->scale[r * 8 + c];
+            uint16_t sh = qt->shift[r * 8 + c];
+            qt->corr_256[r][c]      = co; qt->corr_256[r][c + 8]  = co;
+            qt->recip_256[r][c]     = re; qt->recip_256[r][c + 8] = re;
+            qt->scale_256[r][c]     = sc; qt->scale_256[r][c + 8] = sc;
+            for (int l = 0; l < 4; l++) {
+                qt->corr_512[r][l * 8 + c]  = co;
+                qt->recip_512[r][l * 8 + c] = re;
+                qt->shift_512[r][l * 8 + c] = sh;
+            }
         }
     }
     uint16_t min_bot = 65535;
