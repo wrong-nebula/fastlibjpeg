@@ -1,0 +1,282 @@
+#ifndef FJPEG_INTERNAL_H
+#define FJPEG_INTERNAL_H
+
+#include "fjpeg.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FJPEG_INLINE static inline __attribute__((always_inline))
+#define FJPEG_NOINLINE __attribute__((noinline))
+#define FJPEG_LIKELY(x) __builtin_expect(!!(x), 1)
+#define FJPEG_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define FJPEG_ALIGN(n) __attribute__((aligned(n)))
+#define FJPEG_RESTRICT __restrict__
+#else
+#define FJPEG_INLINE static inline
+#define FJPEG_NOINLINE
+#define FJPEG_LIKELY(x) (x)
+#define FJPEG_UNLIKELY(x) (x)
+#define FJPEG_ALIGN(n)
+#define FJPEG_RESTRICT
+#endif
+
+/* Natural-order -> zigzag-order index mapping and inverse. */
+extern const uint8_t fjpeg_zigzag_to_natural[64];
+extern const uint8_t fjpeg_natural_to_zigzag[64];
+
+/* Standard Annex K quantization tables (natural order). */
+extern const uint8_t fjpeg_std_luma_quant[64];
+extern const uint8_t fjpeg_std_chroma_quant[64];
+
+/* Standard Annex K Huffman specs. */
+extern const uint8_t fjpeg_bits_dc_luma[17];
+extern const uint8_t fjpeg_val_dc_luma[12];
+extern const uint8_t fjpeg_bits_dc_chroma[17];
+extern const uint8_t fjpeg_val_dc_chroma[12];
+extern const uint8_t fjpeg_bits_ac_luma[17];
+extern const uint8_t fjpeg_val_ac_luma[162];
+extern const uint8_t fjpeg_bits_ac_chroma[17];
+extern const uint8_t fjpeg_val_ac_chroma[162];
+
+/* Quantization table precomputed in BOTH natural order and zigzag order. */
+typedef struct {
+    FJPEG_ALIGN(64) uint16_t qval[64];      /* raw 1..255 quant values (natural order) */
+    FJPEG_ALIGN(64) uint16_t qval_zz[64];   /* raw 1..255 quant values (zigzag order) */
+    /* Exact reciprocal division for |coef| <= 16384:
+     * q = (((uint32_t)(abs(coef) + corr) * recip) >> 16) >> shift
+     * (Also store scale = 1 << (16 - shift) for AVX2 double-vpmulhuw,
+     *  and neg_shift = -shift for NEON vshlq_u16,
+     *  and recip_s15 + neg_shift_s15 for NEON vqdmulhq_s16.)
+     */
+    FJPEG_ALIGN(64) uint16_t corr[64];      /* 4 * qval (natural order) */
+    FJPEG_ALIGN(64) uint16_t recip[64];     /* u16 reciprocal (natural order) */
+    FJPEG_ALIGN(64) uint16_t shift[64];     /* right shift after >>16 (natural order) */
+    FJPEG_ALIGN(64) uint16_t scale[64];     /* 1 << (16 - shift) for AVX2 (natural order) */
+    FJPEG_ALIGN(64) int16_t  neg_shift[64]; /* -(int16_t)shift for NEON vshlq_u16 (natural order) */
+    FJPEG_ALIGN(64) int16_t  s15_recip[64]; /* signed Q15 recip for NEON vqdmulhq_s16 (natural) */
+    FJPEG_ALIGN(64) int16_t  s15_nshift[64];/* -(shift + 1) for NEON vqdmulhq_s16 (natural) */
+    /* Zigzag-ordered variants for kernels that permute before quant or quant directly */
+    FJPEG_ALIGN(64) uint16_t corr_zz[64];
+    FJPEG_ALIGN(64) uint16_t recip_zz[64];
+    FJPEG_ALIGN(64) uint16_t shift_zz[64];
+    FJPEG_ALIGN(64) uint16_t scale_zz[64];
+    FJPEG_ALIGN(64) int16_t  neg_shift_zz[64];
+} fjpeg_quant_t;
+
+/*
+ * Fast Huffman table with packed L1-resident direct LUTs:
+ *
+ * Packing of uint32_t fast entry:
+ *   bits [4:0]   = total_len (1..27)
+ *   bits [31:5]  = (huff_code << nbits) | extra_bits  (right-aligned in bits [31:5],
+ *                  i.e., entry >> 5 is the combined code+extra value of length `entry & 31`!)
+ * Wait: max total_len is 16 + 11 = 27 bits, and 27 + 5 = 32 bits! Fits in uint32_t EXACTLY!
+ *
+ * AC fast LUT:
+ *   ac_lut[run * 64 + (val + 32)] for run in 0..15, val in -31..+31 (nonzero).
+ *   Size = 16 * 64 * 4 = 4096 bytes (4 KB -> tiny fraction of L1D!).
+ *   Index check: ((uint32_t)(val + 31) < 63u) covers [-31..+31] in ONE unsigned compare!
+ *
+ * DC fast LUT:
+ *   dc_lut[diff + 256] for diff in -255..+255.
+ *   Size = 512 * 4 = 2048 bytes (2 KB).
+ *   Index check: ((uint32_t)(diff + 255) < 511u).
+ */
+typedef struct {
+    uint8_t  bits[17];        /* Annex C BITS (1..16) */
+    uint8_t  huffval[256];    /* Annex C HUFFVAL */
+    int      num_syms;
+    uint32_t ehufco[256];     /* code per symbol */
+    uint8_t  ehufsi[256];     /* length per symbol */
+    /* Packed (code << 5) | len for EOB (0x00) and ZRL (0xF0) */
+    uint32_t eob_packed;
+    uint32_t zrl_packed;
+    /* Direct combined LUTs */
+    FJPEG_ALIGN(64) uint32_t dc_lut[512];       /* for DC diff in [-255..+255], offset +256 */
+    FJPEG_ALIGN(64) uint32_t ac_lut[16 * 64];   /* for run 0..15, val in [-31..+31], offset +32 */
+} fjpeg_huff_t;
+
+/*
+ * Branchless 64-bit bitbuffer writing to a raw (unstuffed) L1 scratch buffer.
+ * Invariant:
+ *   - `bitbuf` holds `bits` valid bits in its MOST-SIGNIFICANT positions
+ *     (bits [63 .. 64-bits], lower bits are 0).
+ *   - After flush, `0 <= bits <= 7`.
+ *   - Caller ensures at least 16 bytes of slack in `raw_ptr` before flushing chunk.
+ */
+typedef struct {
+    uint64_t bitbuf;
+    uint32_t bits;
+    uint8_t *raw_ptr;
+    uint8_t *raw_base;
+    uint8_t *raw_flush_limit;
+    uint8_t *out_ptr;
+    uint8_t *out_end;
+    int      overflow;
+    int      isa; /* for choosing SIMD 0xFF stuffer */
+} fjpeg_bitwriter_t;
+
+/* Compact token for 2-pass optimal Huffman encoding:
+ * Each token is a uint32_t:
+ *   - Normal symbol (DC or AC):
+ *       bits [7:0]   = Huffman symbol (0..255: DC cat, or (run<<4)|cat, or EOB=0, ZRL=0xF0)
+ *       bits [15:8]  = extra_len (0..11)
+ *       bits [31:16] = extra_bits (0..2047)
+ *   - Component / table switch & restart markers encoded cleanly per block!
+ * Even faster: store separate compact token stream per block where:
+ *   bit 31 = 0 -> normal symbol: bits [7:0]=sym, bits [11:8]=extra_len, bits [27:16]=extra_bits, bit 30=is_chroma, bit 29=is_dc
+ *   bit 31 = 1 -> restart marker: bits [2:0] = rst_idx (0..7)
+ * Wait: storing `is_chroma` and `is_dc` per block? Actually we know the exact MCU block
+ * pattern (4:2:0 = Y,Y,Y,Y,Cb,Cr; 4:2:2 = Y,Y,Cb,Cr; 4:4:4 = Y,Cb,Cr; gray = Y),
+ * and every block starts with 1 DC token followed by AC tokens ending with either EOB or
+ * reaching k==63! Even simpler: store `uint32_t` token with:
+ *   bits [7:0]   = sym (0..255)
+ *   bits [11:8]  = extra_len (0..11)
+ *   bits [13:12] = table_id (0=DC_Y, 1=AC_Y, 2=DC_C, 3=AC_C)
+ *   bit  14      = 1 if restart marker (bits [2:0] = rst_num)
+ *   bits [31:16] = extra_bits (right-aligned)
+ * Look how clean Pass 2 becomes:
+ *   ONE flat linear loop over `tokens[0..n_tokens]`!
+ *   NO block boundaries, NO DC/AC state machine, NO zero skipping, NO clz!
+ *   Just `table_id = (t >> 12) & 3; sym = t & 255; ...`!
+ */
+typedef uint32_t fjpeg_tok_t;
+
+#define FJPEG_TOK_RST_FLAG (1u << 14)
+#define FJPEG_TOK_MAKE(tbl, sym, xlen, xbits) \
+    ((uint32_t)(sym) | ((uint32_t)(xlen) << 8) | ((uint32_t)(tbl) << 12) | ((uint32_t)(xbits) << 16))
+#define FJPEG_TOK_MAKE_RST(rst_num) \
+    (FJPEG_TOK_RST_FLAG | ((uint32_t)(rst_num) & 7u))
+
+/* Encoder reusable context */
+struct fjpeg_ctx {
+    /* Raw unstuffed scratch buffer (L1/L2 resident, flushed periodically with SIMD 0xFF stuffer) */
+    uint8_t *raw_buf;
+    size_t   raw_cap;
+
+    /* Scratch for 2-pass optimal Huffman token stream */
+    fjpeg_tok_t *tok_buf;
+    size_t       tok_cap;
+
+    /* Scratch row buffer for edge-padded partial MCU rows (max width * 3 * 16) */
+    uint8_t *edge_buf;
+    size_t   edge_cap;
+
+    /* Quantization & Huffman tables */
+    fjpeg_quant_t q_luma;
+    fjpeg_quant_t q_chroma;
+    fjpeg_huff_t  h_dc_luma;
+    fjpeg_huff_t  h_dc_chroma;
+    fjpeg_huff_t  h_ac_luma;
+    fjpeg_huff_t  h_ac_chroma;
+    int           cached_quality;
+    int           std_huff_init;
+
+    /* Profiling counters */
+    fjpeg_profile_t last_prof;
+};
+
+/* Core helpers */
+void fjpeg_init_quant_tables(fjpeg_quant_t *ql, fjpeg_quant_t *qc, int quality);
+void fjpeg_build_huff_table(fjpeg_huff_t *ht, const uint8_t bits[17], const uint8_t *huffval);
+void fjpeg_gen_optimal_huff(fjpeg_huff_t *ht, const uint64_t freq[257]);
+int  fjpeg_ensure_tok_cap(fjpeg_ctx_t *ctx, size_t need);
+
+/* Bitwriter & SIMD 0xFF byte-stuffing */
+void fjpeg_bw_init(fjpeg_bitwriter_t *bw, uint8_t *raw_buf, size_t raw_cap,
+                   uint8_t *out_buf, size_t out_cap, int isa);
+void fjpeg_bw_flush_raw(fjpeg_bitwriter_t *bw);
+void fjpeg_bw_pad_and_flush(fjpeg_bitwriter_t *bw);
+void fjpeg_bw_emit_restart(fjpeg_bitwriter_t *bw, int rst_num);
+
+/* SIMD 0xFF byte-stuffers: return pointer past written bytes in `dst` */
+uint8_t *fjpeg_stuff_ff_scalar(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
+#if defined(__aarch64__) || defined(_M_ARM64)
+uint8_t *fjpeg_stuff_ff_neon(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
+uint8_t *fjpeg_stuff_ff_avx512(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
+#endif
+
+/* Huffman single-block encoders (from zigzag-ordered int16_t[64] + 64-bit nzmask) */
+void fjpeg_huff_encode_block(
+    fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
+    const int16_t zz[64],
+    uint64_t nzmask,
+    int *FJPEG_RESTRICT last_dc,
+    const fjpeg_huff_t *FJPEG_RESTRICT h_dc,
+    const fjpeg_huff_t *FJPEG_RESTRICT h_ac);
+
+/* Token recorder for 2-pass optimal Huffman */
+fjpeg_tok_t *fjpeg_record_block_tokens(
+    fjpeg_tok_t *FJPEG_RESTRICT dst,
+    const int16_t zz[64],
+    uint64_t nzmask,
+    int *FJPEG_RESTRICT last_dc,
+    int is_chroma,
+    uint64_t freq_dc[257],
+    uint64_t freq_ac[257]);
+
+/* Pass 2 optimal Huffman encoder from recorded token stream */
+void fjpeg_huff_emit_tokens(
+    fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
+    const fjpeg_tok_t *FJPEG_RESTRICT toks,
+    size_t n_toks,
+    const fjpeg_huff_t *h_dc_y,
+    const fjpeg_huff_t *h_ac_y,
+    const fjpeg_huff_t *h_dc_c,
+    const fjpeg_huff_t *h_ac_c);
+
+/* Backend scan encoders (encode all MCU rows; either directly to `bw` or into `ctx->tok_buf` for opt) */
+typedef struct {
+    fjpeg_ctx_t *ctx;
+    const uint8_t *src;
+    int width;
+    int height;
+    int stride;
+    fjpeg_subsamp_t subsamp;
+    int optimize_coding;
+    int restart_in_rows;
+    fjpeg_bitwriter_t *bw;
+    /* For 2-pass optimal Huffman: */
+    size_t n_toks;
+    uint64_t freq_dc_y[257];
+    uint64_t freq_ac_y[257];
+    uint64_t freq_dc_c[257];
+    uint64_t freq_ac_c[257];
+} fjpeg_scan_state_t;
+
+void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st);
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st);
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st);
+void fjpeg_encode_scan_avx512(fjpeg_scan_state_t *st);
+#endif
+
+/* Bit-manipulation inline helpers */
+FJPEG_INLINE uint32_t fjpeg_bswap64_u64(uint64_t x) {
+    (void)x;
+    return 0;
+}
+#define FJPEG_BSWAP64(x) __builtin_bswap64(x)
+
+FJPEG_INLINE int fjpeg_ctz64(uint64_t x) {
+    return __builtin_ctzll(x);
+}
+
+FJPEG_INLINE int fjpeg_clz32(uint32_t x) {
+    return __builtin_clz(x);
+}
+
+/* Compute JPEG category (nbits = 1..11) for nonzero abs value `av` */
+FJPEG_INLINE int fjpeg_nbits_nonzero(uint32_t av) {
+    return 32 - __builtin_clz(av);
+}
+
+#endif /* FJPEG_INTERNAL_H */
