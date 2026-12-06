@@ -12,9 +12,19 @@
 #define FJPEG_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define FJPEG_ALIGN(n) __attribute__((aligned(n)))
 #define FJPEG_RESTRICT __restrict__
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64)) && defined(__has_attribute)
+#if __has_attribute(preserve_most)
+#define FJPEG_COLD_PM __attribute__((noinline, cold, preserve_most))
+#else
+#define FJPEG_COLD_PM __attribute__((noinline, cold))
+#endif
+#else
+#define FJPEG_COLD_PM __attribute__((noinline, cold))
+#endif
 #else
 #define FJPEG_INLINE static inline
 #define FJPEG_NOINLINE
+#define FJPEG_COLD_PM
 #define FJPEG_LIKELY(x) (x)
 #define FJPEG_UNLIKELY(x) (x)
 #define FJPEG_ALIGN(n)
@@ -41,19 +51,8 @@ extern const uint8_t fjpeg_val_ac_chroma[162];
 
 /* Quantization table precomputed in BOTH natural order and zigzag order. */
 typedef struct {
-    FJPEG_ALIGN(64) uint16_t qval[64];      /* raw 1..255 quant values (natural order) */
-    FJPEG_ALIGN(64) uint16_t qval_zz[64];   /* raw 1..255 quant values (zigzag order) */
-    /* Exact reciprocal division for |coef| <= 16384:
-     * q = (((uint32_t)(abs(coef) + corr) * recip) >> 16) >> shift
-     * (Also store scale = 1 << (16 - shift) for AVX2 double-vpmulhuw,
-     *  and neg_shift = -shift for NEON vshlq_u16,
-     *  and recip_s15 + neg_shift_s15 for NEON vqdmulhq_s16.)
-     */
+    /* Hot NEON arrays first (offsets 0x000, 0x080, 0x100 -> 384B total, all ARM64 ldp-addressable!) */
     FJPEG_ALIGN(64) uint16_t corr[64];      /* 4 * qval (natural order) */
-    FJPEG_ALIGN(64) uint16_t recip[64];     /* u16 reciprocal (natural order) */
-    FJPEG_ALIGN(64) uint16_t shift[64];     /* right shift after >>16 (natural order) */
-    FJPEG_ALIGN(64) uint16_t scale[64];     /* 1 << (16 - shift) for AVX2 (natural order) */
-    FJPEG_ALIGN(64) int16_t  neg_shift[64]; /* -(int16_t)shift for NEON vshlq_u16 (natural order) */
     FJPEG_ALIGN(64) int16_t  s15_recip[64]; /* signed Q15 recip for NEON vqdmulhq_s16 (natural) */
     FJPEG_ALIGN(64) int16_t  s15_nshift[64];/* -(shift + 1) for NEON vqdmulhq_s16 (natural) */
     /* Pre-duplicated 256-bit & 512-bit rows for zero-spill AVX2 (2-blk) & AVX-512 (4-blk) quant */
@@ -63,6 +62,13 @@ typedef struct {
     FJPEG_ALIGN(64) uint16_t corr_512[8][32];
     FJPEG_ALIGN(64) uint16_t recip_512[8][32];
     FJPEG_ALIGN(64) uint16_t shift_512[8][32];
+    /* Scalar / reference & header arrays */
+    FJPEG_ALIGN(64) uint16_t qval[64];      /* raw 1..255 quant values (natural order) */
+    FJPEG_ALIGN(64) uint16_t qval_zz[64];   /* raw 1..255 quant values (zigzag order) */
+    FJPEG_ALIGN(64) uint16_t recip[64];     /* u16 reciprocal (natural order) */
+    FJPEG_ALIGN(64) uint16_t shift[64];     /* right shift after >>16 (natural order) */
+    FJPEG_ALIGN(64) uint16_t scale[64];     /* 1 << (16 - shift) for AVX2 (natural order) */
+    FJPEG_ALIGN(64) int16_t  neg_shift[64]; /* -(int16_t)shift for NEON vshlq_u16 (natural order) */
     /* Zigzag-ordered variants for kernels that permute before quant or quant directly */
     FJPEG_ALIGN(64) uint16_t corr_zz[64];
     FJPEG_ALIGN(64) uint16_t recip_zz[64];
@@ -79,15 +85,16 @@ typedef struct {
  * Fast Huffman table with packed L1-resident direct LUTs:
  *
  * Packing of uint32_t fast entry:
- *   bits [4:0]   = total_len (1..27)
- *   bits [31:5]  = (huff_code << nbits) | extra_bits  (right-aligned in bits [31:5],
- *                  i.e., entry >> 5 is the combined code+extra value of length `entry & 31`!)
- * Wait: max total_len is 16 + 11 = 27 bits, and 27 + 5 = 32 bits! Fits in uint32_t EXACTLY!
+ *   bits [5:0]   = total_len (1..24; <= 24 < 64)
+ *   bits [31:6]  = (huff_code << nbits) | extra_bits  (right-aligned in bits [31:6],
+ *                  i.e., entry >> 6 is the combined code+extra value of length `entry & 63`!)
+ *   - 6-bit length field enables hardware shift-mask elision on BMI2 (`shlx`) & ARM64 (`lsl`)
+ *     and carry-free pair length addition `(e0 + e1) & 63u == l0 + l1` (since l0+l1 <= 44 < 64)!
  *
- * AC fast LUT:
- *   ac_lut[run * 64 + (val + 32)] for run in 0..15, val in -31..+31 (nonzero).
- *   Size = 16 * 64 * 4 = 4096 bytes (4 KB -> tiny fraction of L1D!).
- *   Index check: ((uint32_t)(val + 31) < 63u) covers [-31..+31] in ONE unsigned compare!
+ * AC fast LUT (value-major for 21x smaller L1D footprint):
+ *   ac_lut[((val + 64) << 4) | run] for val in -64..+63 (nonzero), run in 0..15.
+ *   All 16 runs for a given coefficient value sit in ONE 64-byte cache line (|val|<=3 = 384 B)!
+ *   Indexed via `ac_mid = ac_lut + 1024` as `ac_mid[((intptr_t)val << 4) + (intptr_t)run]`.
  *
  * DC fast LUT:
  *   dc_lut[diff + 256] for diff in -255..+255.
@@ -100,12 +107,12 @@ typedef struct {
     int      num_syms;
     uint32_t ehufco[256];     /* code per symbol */
     uint8_t  ehufsi[256];     /* length per symbol */
-    /* Packed (code << 5) | len for EOB (0x00) and ZRL (0xF0) */
+    /* Packed (code << 6) | len for EOB (0x00) and ZRL (0xF0) */
     uint32_t eob_packed;
     uint32_t zrl_packed;
     /* Direct combined LUTs */
     FJPEG_ALIGN(64) uint32_t dc_lut[512];        /* for DC diff in [-255..+255], offset +256 */
-    FJPEG_ALIGN(64) uint32_t ac_lut[16 * 128];   /* for run 0..15, val in [-64..+63], offset +64 */
+    FJPEG_ALIGN(64) uint32_t ac_lut[128 * 16];   /* value-major: ((val+64)<<4)|run, mid = +1024 */
 } fjpeg_huff_t;
 
 /*
@@ -186,6 +193,9 @@ struct fjpeg_ctx {
 
     /* Profiling counters */
     fjpeg_profile_t last_prof;
+
+    /* Lazily-allocated persistent thread pool for params->threads > 1 */
+    struct fjpeg_mt_pool *mt_pool;
 };
 
 /* Core helpers */
@@ -210,6 +220,34 @@ uint8_t *fjpeg_stuff_ff_neon(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
 uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
 uint8_t *fjpeg_stuff_ff_avx512(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
 #endif
+
+/* Lightweight value-copied state for cold slow-block fallback (keeps hot bitbuf/bits/raw_ptr in SSA regs!) */
+typedef struct {
+    uint64_t bitbuf;
+    uint32_t bits;
+    uint8_t *raw_ptr;
+} fjpeg_bw_state_t;
+
+FJPEG_COLD_PM void fjpeg_huff_encode_dc_slow(
+    fjpeg_bw_state_t *FJPEG_RESTRICT st,
+    int diff,
+    const fjpeg_huff_t *FJPEG_RESTRICT h_dc);
+
+FJPEG_COLD_PM void fjpeg_huff_encode_ac_slow_tail(
+    fjpeg_bw_state_t *FJPEG_RESTRICT st,
+    const int16_t *FJPEG_RESTRICT ac_zz,
+    uint64_t ac_mask,
+    int next_exp,
+    const fjpeg_huff_t *FJPEG_RESTRICT h_ac);
+
+FJPEG_INLINE void fjpeg_huff_encode_ac_slow_block(
+    fjpeg_bw_state_t *FJPEG_RESTRICT st,
+    const int16_t *FJPEG_RESTRICT ac_zz,
+    uint64_t ac_mask,
+    const fjpeg_huff_t *FJPEG_RESTRICT h_ac)
+{
+    fjpeg_huff_encode_ac_slow_tail(st, ac_zz, ac_mask, 0, h_ac);
+}
 
 /* Huffman single-block encoders (from zigzag-ordered int16_t[64] + 64-bit nzmask) */
 void fjpeg_huff_encode_block(
@@ -250,6 +288,9 @@ typedef struct {
     fjpeg_subsamp_t subsamp;
     int optimize_coding;
     int restart_in_rows;
+    int row_start;   /* Inclusive starting MCU row (0 for full frame) */
+    int row_end;     /* Exclusive ending MCU row (0 = full mcus_y) */
+    int rst_start;   /* Starting RST marker index (0..7) for this slice */
     fjpeg_bitwriter_t *bw;
     /* For 2-pass optimal Huffman: */
     size_t n_toks;
@@ -283,6 +324,16 @@ FJPEG_INLINE int fjpeg_ctz64(uint64_t x) {
 
 FJPEG_INLINE int fjpeg_clz32(uint32_t x) {
     return __builtin_clz(x);
+}
+
+/* 5-op O(1) certificate: returns 1 iff ac_mask (bits 0..62) has ZERO runs of >= 16 zeros */
+FJPEG_INLINE uint64_t fjpeg_no_zrl64(uint64_t ac_mask) {
+    uint64_t s = (ac_mask << 1) | 1ULL;
+    s |= s << 1;
+    s |= s << 2;
+    s |= s << 4;
+    s |= s << 8;
+    return (uint64_t)((s & (s + 1ULL)) == 0ULL);
 }
 
 /* Compute JPEG category (nbits = 1..11) for nonzero abs value `av` */

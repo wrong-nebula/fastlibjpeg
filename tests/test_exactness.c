@@ -273,6 +273,42 @@ int main(int argc, char **argv) {
     printf("[PASS] Exhaustive exactness suite (%s): %d/%d 0-diff DCT exact (%d/%d byte-identical to libjpeg-turbo)\n",
            fjpeg_isa_name(isa), total, total, byte_exact, total);
 
+    /* Multi-threaded byte-identical restart-interval verification (threads = 2, 3, 4, 8) */
+    static const int mt_dims[][2] = { {17, 15}, {63, 47}, {193, 129}, {320, 240}, {513, 385} };
+    static const int mt_rsts[] = { 1, 2, 3, 7 };
+    static const int mt_threads[] = { 2, 4, 8, 3 }; /* grows then shrinks pool on same ctx! */
+    uint8_t *mt_img = (uint8_t *)malloc(520 * 400 * 3);
+    for (size_t i = 0; i < 520u * 400u * 3u; i++) mt_img[i] = (uint8_t)(xorshift32() & 0xFF);
+    int mt_total = 0;
+    for (size_t di = 0; di < sizeof(mt_dims)/sizeof(mt_dims[0]); di++) {
+        int w = mt_dims[di][0], h = mt_dims[di][1];
+        for (size_t si = 0; si < 4; si++) {
+            int rst = mt_rsts[(di + si) % 4];
+            int q = (si == 2) ? 95 : 85;
+            size_t st = turbo_encode(mt_img, w, h, q, subs[si], 0, rst, b_turbo, cap);
+            for (size_t ti = 0; ti < sizeof(mt_threads)/sizeof(mt_threads[0]); ti++) {
+                fjpeg_params_t p;
+                fjpeg_default_params(&p);
+                p.quality = q;
+                p.subsamp = subs[si];
+                p.restart_in_rows = rst;
+                p.threads = mt_threads[ti];
+                p.isa = isa;
+                size_t sf = 0;
+                int rc = fjpeg_encode(ctx, mt_img, w, h, 0, &p, b_fjpeg, cap, &sf);
+                if (rc != 0 || sf != st || memcmp(b_turbo, b_fjpeg, st) != 0) {
+                    fprintf(stderr, "FAIL MT (%s) rc=%d w=%d h=%d ss=%d rst=%d threads=%d (turbo=%zu fjpeg=%zu)\n",
+                            fjpeg_isa_name(isa), rc, w, h, (int)subs[si], rst, mt_threads[ti], st, sf);
+                    return 1;
+                }
+                mt_total++;
+            }
+        }
+    }
+    printf("[PASS] Multi-threaded restart-interval suite (%s): %d/%d byte-identical to libjpeg-turbo\n",
+           fjpeg_isa_name(isa), mt_total, mt_total);
+    free(mt_img);
+
     free(img);
     free(b_turbo);
     free(b_fjpeg);

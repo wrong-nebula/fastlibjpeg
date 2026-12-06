@@ -84,6 +84,20 @@ uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
 #define PACK_S16_PAIR(lo16, hi16) \
     ((int)(((uint32_t)(uint16_t)(int16_t)(hi16) << 16) | (uint32_t)(uint16_t)(int16_t)(lo16)))
 
+#define REP8_I32(x) { (x),(x),(x),(x),(x),(x),(x),(x) }
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_ce2[8] = REP8_I32(PACK_S16_PAIR(  4433, 10703));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_ce6[8] = REP8_I32(PACK_S16_PAIR(-10704,  4433));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c7a[8] = REP8_I32(PACK_S16_PAIR(-11363,  9633));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c7b[8] = REP8_I32(PACK_S16_PAIR( -6436,  2260));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c5a[8] = REP8_I32(PACK_S16_PAIR(  9633,  2261));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c5b[8] = REP8_I32(PACK_S16_PAIR(-11362,  6437));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c3a[8] = REP8_I32(PACK_S16_PAIR( -6436,-11362));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c3b[8] = REP8_I32(PACK_S16_PAIR( -2259,  9633));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c1a[8] = REP8_I32(PACK_S16_PAIR(  2260,  6437));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_c1b[8] = REP8_I32(PACK_S16_PAIR(  9633, 11363));
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_rnd11[8] = REP8_I32(1 << 10);
+static FJPEG_ALIGN(32) const int32_t avx2_fdct_rnd15[8] = REP8_I32(1 << 14);
+
 #define AVX2_FDCT_1D_2X_BODY(r0, r1, r2, r3, r4, r5, r6, r7, SHIFT, IS_PASS1) do { \
     __m256i _t0 = _mm256_add_epi16(r0, r7); \
     __m256i _t7 = _mm256_sub_epi16(r0, r7); \
@@ -108,66 +122,65 @@ uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
         r4 = _mm256_srai_epi16(_mm256_add_epi16(_mm256_sub_epi16(_t10, _t11), _v2), 2); \
     } \
     \
-    __m256i _vrnd = _mm256_set1_epi32(1 << ((SHIFT) - 1)); \
+    const __m256i *_prnd = (const __m256i *)((IS_PASS1) ? avx2_fdct_rnd11 : avx2_fdct_rnd15); \
     \
     /* Even part: r2 = (4433*t12 + 10703*t13 + rnd) >> SHIFT, r6 = (-10704*t12 + 4433*t13 + rnd) >> SHIFT */ \
     __m256i _e_lo = _mm256_unpacklo_epi16(_t12, _t13); \
     __m256i _e_hi = _mm256_unpackhi_epi16(_t12, _t13); \
-    __m256i _ce2  = _mm256_set1_epi32(PACK_S16_PAIR(  4433, 10703)); \
-    __m256i _ce6  = _mm256_set1_epi32(PACK_S16_PAIR(-10704,  4433)); \
-    __m256i _e2l  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_lo, _ce2), _vrnd), SHIFT); \
-    __m256i _e2h  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_hi, _ce2), _vrnd), SHIFT); \
-    __m256i _e6l  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_lo, _ce6), _vrnd), SHIFT); \
-    __m256i _e6h  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_hi, _ce6), _vrnd), SHIFT); \
+    __m256i _e2l  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_lo, _mm256_load_si256((const __m256i *)avx2_fdct_ce2)), _mm256_load_si256(_prnd)), SHIFT); \
+    __m256i _e2h  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_hi, _mm256_load_si256((const __m256i *)avx2_fdct_ce2)), _mm256_load_si256(_prnd)), SHIFT); \
+    __m256i _e6l  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_lo, _mm256_load_si256((const __m256i *)avx2_fdct_ce6)), _mm256_load_si256(_prnd)), SHIFT); \
+    __m256i _e6h  = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_e_hi, _mm256_load_si256((const __m256i *)avx2_fdct_ce6)), _mm256_load_si256(_prnd)), SHIFT); \
     r2 = _mm256_packs_epi32(_e2l, _e2h); \
     r6 = _mm256_packs_epi32(_e6l, _e6h); \
     \
-    /* Odd part: exact 4x4 matrix via 2x vpmaddwd per output! */ \
+    /* Odd part: exact 4x4 matrix via 2x vpmaddwd per output (memory-folded constants -> ZERO spills!) */ \
     __m256i _t45l = _mm256_unpacklo_epi16(_t4, _t5); \
     __m256i _t45h = _mm256_unpackhi_epi16(_t4, _t5); \
     __m256i _t67l = _mm256_unpacklo_epi16(_t6, _t7); \
     __m256i _t67h = _mm256_unpackhi_epi16(_t6, _t7); \
     \
-    __m256i _c7a = _mm256_set1_epi32(PACK_S16_PAIR(-11363,  9633)); \
-    __m256i _c7b = _mm256_set1_epi32(PACK_S16_PAIR( -6436,  2260)); \
     __m256i _o7l = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45l, _c7a), _mm256_madd_epi16(_t67l, _c7b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45l, _mm256_load_si256((const __m256i *)avx2_fdct_c7a)), \
+        _mm256_madd_epi16(_t67l, _mm256_load_si256((const __m256i *)avx2_fdct_c7b))), _mm256_load_si256(_prnd)), SHIFT); \
     __m256i _o7h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45h, _c7a), _mm256_madd_epi16(_t67h, _c7b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45h, _mm256_load_si256((const __m256i *)avx2_fdct_c7a)), \
+        _mm256_madd_epi16(_t67h, _mm256_load_si256((const __m256i *)avx2_fdct_c7b))), _mm256_load_si256(_prnd)), SHIFT); \
     r7 = _mm256_packs_epi32(_o7l, _o7h); \
     \
-    __m256i _c5a = _mm256_set1_epi32(PACK_S16_PAIR(  9633,  2261)); \
-    __m256i _c5b = _mm256_set1_epi32(PACK_S16_PAIR(-11362,  6437)); \
     __m256i _o5l = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45l, _c5a), _mm256_madd_epi16(_t67l, _c5b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45l, _mm256_load_si256((const __m256i *)avx2_fdct_c5a)), \
+        _mm256_madd_epi16(_t67l, _mm256_load_si256((const __m256i *)avx2_fdct_c5b))), _mm256_load_si256(_prnd)), SHIFT); \
     __m256i _o5h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45h, _c5a), _mm256_madd_epi16(_t67h, _c5b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45h, _mm256_load_si256((const __m256i *)avx2_fdct_c5a)), \
+        _mm256_madd_epi16(_t67h, _mm256_load_si256((const __m256i *)avx2_fdct_c5b))), _mm256_load_si256(_prnd)), SHIFT); \
     r5 = _mm256_packs_epi32(_o5l, _o5h); \
     \
-    __m256i _c3a = _mm256_set1_epi32(PACK_S16_PAIR( -6436,-11362)); \
-    __m256i _c3b = _mm256_set1_epi32(PACK_S16_PAIR( -2259,  9633)); \
     __m256i _o3l = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45l, _c3a), _mm256_madd_epi16(_t67l, _c3b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45l, _mm256_load_si256((const __m256i *)avx2_fdct_c3a)), \
+        _mm256_madd_epi16(_t67l, _mm256_load_si256((const __m256i *)avx2_fdct_c3b))), _mm256_load_si256(_prnd)), SHIFT); \
     __m256i _o3h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45h, _c3a), _mm256_madd_epi16(_t67h, _c3b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45h, _mm256_load_si256((const __m256i *)avx2_fdct_c3a)), \
+        _mm256_madd_epi16(_t67h, _mm256_load_si256((const __m256i *)avx2_fdct_c3b))), _mm256_load_si256(_prnd)), SHIFT); \
     r3 = _mm256_packs_epi32(_o3l, _o3h); \
     \
-    __m256i _c1a = _mm256_set1_epi32(PACK_S16_PAIR(  2260,  6437)); \
-    __m256i _c1b = _mm256_set1_epi32(PACK_S16_PAIR(  9633, 11363)); \
     __m256i _o1l = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45l, _c1a), _mm256_madd_epi16(_t67l, _c1b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45l, _mm256_load_si256((const __m256i *)avx2_fdct_c1a)), \
+        _mm256_madd_epi16(_t67l, _mm256_load_si256((const __m256i *)avx2_fdct_c1b))), _mm256_load_si256(_prnd)), SHIFT); \
     __m256i _o1h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32( \
-        _mm256_madd_epi16(_t45h, _c1a), _mm256_madd_epi16(_t67h, _c1b)), _vrnd), SHIFT); \
+        _mm256_madd_epi16(_t45h, _mm256_load_si256((const __m256i *)avx2_fdct_c1a)), \
+        _mm256_madd_epi16(_t67h, _mm256_load_si256((const __m256i *)avx2_fdct_c1b))), _mm256_load_si256(_prnd)), SHIFT); \
     r1 = _mm256_packs_epi32(_o1l, _o1h); \
 } while (0)
 
 /* ---------------- AVX2 Double-vpmulhuw Quant + 10-vpshufb 2-Block Zigzag + nzmask ---------------- */
 
-FJPEG_INLINE __m256i quant_row_avx2(__m256i c, const fjpeg_quant_t *qt, int row) {
+FJPEG_INLINE __m256i quant_row_avx2_m(__m256i c, const fjpeg_quant_t *qt, int row, __m256i *out_mag) {
     __m256i av   = _mm256_abs_epi16(c);
     __m256i sum  = _mm256_add_epi16(av, _mm256_load_si256((const __m256i *)qt->corr_256[row]));
     __m256i prod = _mm256_mulhi_epu16(sum, _mm256_load_si256((const __m256i *)qt->recip_256[row]));
     __m256i mag  = _mm256_mulhi_epu16(prod, _mm256_load_si256((const __m256i *)qt->scale_256[row]));
+    *out_mag = mag;
     return _mm256_sign_epi16(mag, c);
 }
 
@@ -178,16 +191,24 @@ FJPEG_INLINE __m256i quant_row_avx2(__m256i c, const fjpeg_quant_t *qt, int row)
         (char)(b0),(char)(b1),(char)(b2),(char)(b3),(char)(b4),(char)(b5),(char)(b6),(char)(b7), \
         (char)(b8),(char)(b9),(char)(b10),(char)(b11),(char)(b12),(char)(b13),(char)(b14),(char)(b15))
 
-/* Verified 10-vpshufb 2-block in-lane zigzag + 64-bit LSB-first nzmask for BOTH Block A & Block B! */
+/* Verified 10-vpshufb 2-block in-lane zigzag + 64-bit LSB-first nzmask with bit 0 = val_ok (|AC| <= 63)!
+ * Incremental _mo accumulation uses ONLY 1 YMM reg (saves 7 YMM regs vs holding _m0.._m7 -> ZERO spills!). */
 #define AVX2_QUANT_ZZ_NZMASK_2X_BODY(r0, r1, r2, r3, r4, r5, r6, r7, qt, dstA, dstB, nzA, nzB) do { \
-    r0 = quant_row_avx2(r0, qt, 0); \
-    r1 = quant_row_avx2(r1, qt, 1); \
-    r2 = quant_row_avx2(r2, qt, 2); \
-    r3 = quant_row_avx2(r3, qt, 3); \
-    r4 = quant_row_avx2(r4, qt, 4); \
-    r5 = quant_row_avx2(r5, qt, 5); \
-    r6 = quant_row_avx2(r6, qt, 6); \
-    r7 = quant_row_avx2(r7, qt, 7); \
+    __m256i _mg, _mo; \
+    r0 = quant_row_avx2_m(r0, qt, 0, &_mo); \
+    _mo = _mm256_and_si256(_mo, _mm256_setr_epi16(0,-1,-1,-1,-1,-1,-1,-1, 0,-1,-1,-1,-1,-1,-1,-1)); \
+    r1 = quant_row_avx2_m(r1, qt, 1, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    r2 = quant_row_avx2_m(r2, qt, 2, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    r3 = quant_row_avx2_m(r3, qt, 3, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    r4 = quant_row_avx2_m(r4, qt, 4, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    r5 = quant_row_avx2_m(r5, qt, 5, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    r6 = quant_row_avx2_m(r6, qt, 6, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    r7 = quant_row_avx2_m(r7, qt, 7, &_mg); _mo = _mm256_or_si256(_mo, _mg); \
+    uint32_t _vok = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi16(_mm256_set1_epi16(64), _mo)); \
+    uint64_t _vokA = (uint64_t)((_vok & 0xFFFFu) == 0xFFFFu); \
+    uint64_t _vokB = (uint64_t)((_vok >> 16) == 0xFFFFu); \
+    \
+    __m256i _vz = _mm256_setzero_si256(); \
     \
     /* z0: (0,0),(0,1),(1,0),(2,0),(1,1),(0,2),(0,3),(1,2) */ \
     __m256i _z0a = _mm256_shuffle_epi8(r0, SHUF16_256( 0, 1, 2, 3,-1,-1,-1,-1,-1,-1, 4, 5, 6, 7,-1,-1)); \
@@ -199,6 +220,11 @@ FJPEG_INLINE __m256i quant_row_avx2(__m256i c, const fjpeg_quant_t *qt, int row)
     __m256i _z1a = _mm256_shuffle_epi8(_t10, SHUF16_256( 2, 3, 0, 1,-1,-1,-1,-1, 4, 5, 6, 7, 8, 9,10,11)); \
     __m256i _z1b = _mm256_slli_si256(_mm256_blend_epi16(r4, r3, 0x02), 4); \
     __m256i _z1  = _mm256_blend_epi16(_z1a, _z1b, 0x0C); \
+    _mm_store_si128((__m128i *)((dstA) +  0), _mm256_castsi256_si128(_z0)); \
+    _mm_store_si128((__m128i *)((dstA) +  8), _mm256_castsi256_si128(_z1)); \
+    _mm_store_si128((__m128i *)((dstB) +  0), _mm256_extracti128_si256(_z0, 1)); \
+    _mm_store_si128((__m128i *)((dstB) +  8), _mm256_extracti128_si256(_z1, 1)); \
+    uint32_t _b01 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z0, _vz), _mm256_cmpeq_epi16(_z1, _vz))); \
     \
     /* z2: (1,4),(2,3),(3,2),(4,1),(5,0),(6,0),(5,1),(4,2) */ \
     __m256i _t20 = _mm256_blend_epi16(_mm256_blend_epi16(r5, r4, 0x02), \
@@ -207,12 +233,17 @@ FJPEG_INLINE __m256i quant_row_avx2(__m256i c, const fjpeg_quant_t *qt, int row)
     __m256i _z2b = _mm256_slli_si256(_mm256_blend_epi16(_mm256_blend_epi16(r6, r5, 0x02), r4, 0x04), 10); \
     __m256i _z2  = _mm256_blend_epi16(_z2a, _z2b, 0xE0); \
     \
-    /* z3: (3,3),(2,4),(1,5),(0,6),(0,7),(1,6),(2,5),(3,4) */ \
+    /* z3: (3,3),(2,4),(1,5),(0,6),(0,7),(1,6),(2,5),(3,4) — r0 dies after z3! */ \
     __m256i _t30 = _mm256_blend_epi16(_mm256_blend_epi16(r0, r1, 0x20), _mm256_blend_epi16(r2, r3, 0x08), 0x18); \
     __m256i _z3a = _mm256_srli_si256(_t30, 6); \
     __m256i _t31 = _mm256_blend_epi16(_mm256_blend_epi16(r3, r2, 0x20), r1, 0x40); \
     __m256i _z3b = _mm256_shuffle_epi8(_t31, SHUF16_256(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,12,13,10,11, 8, 9)); \
     __m256i _z3  = _mm256_blend_epi16(_z3a, _z3b, 0xE0); \
+    _mm_store_si128((__m128i *)((dstA) + 16), _mm256_castsi256_si128(_z2)); \
+    _mm_store_si128((__m128i *)((dstA) + 24), _mm256_castsi256_si128(_z3)); \
+    _mm_store_si128((__m128i *)((dstB) + 16), _mm256_extracti128_si256(_z2, 1)); \
+    _mm_store_si128((__m128i *)((dstB) + 24), _mm256_extracti128_si256(_z3, 1)); \
+    uint32_t _b23 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z2, _vz), _mm256_cmpeq_epi16(_z3, _vz))); \
     \
     /* z4: (4,3),(5,2),(6,1),(7,0),(7,1),(6,2),(5,3),(4,4) */ \
     __m256i _t40 = _mm256_blend_epi16(_mm256_blend_epi16(r7, r6, 0x02), _mm256_blend_epi16(r5, r4, 0x18), 0x1C); \
@@ -220,13 +251,18 @@ FJPEG_INLINE __m256i quant_row_avx2(__m256i c, const fjpeg_quant_t *qt, int row)
     __m256i _z4b = _mm256_slli_si256(_mm256_blend_epi16(_mm256_blend_epi16(r7, r6, 0x04), r5, 0x08), 6); \
     __m256i _z4  = _mm256_blend_epi16(_z4a, _z4b, 0x70); \
     \
-    /* z5: (3,5),(2,6),(1,7),(2,7),(3,6),(4,5),(5,4),(6,3) */ \
+    /* z5: (3,5),(2,6),(1,7),(2,7),(3,6),(4,5),(5,4),(6,3) — r1, r2 die after z5! */ \
     __m256i _t50 = _mm256_blend_epi16(_mm256_blend_epi16(r6, r5, 0x10), \
                        _mm256_blend_epi16(_mm256_blend_epi16(r3, r2, 0x40), r1, 0x80), 0xE0); \
     __m256i _z5a = _mm256_shuffle_epi8(_t50, SHUF16_256(10,11,12,13,14,15,-1,-1,-1,-1,-1,-1, 8, 9, 6, 7)); \
     __m256i _t51 = _mm256_blend_epi16(_mm256_blend_epi16(r4, r3, 0x40), r2, 0x80); \
     __m256i _z5b = _mm256_shuffle_epi8(_t51, SHUF16_256(-1,-1,-1,-1,-1,-1,14,15,12,13,10,11,-1,-1,-1,-1)); \
     __m256i _z5  = _mm256_blend_epi16(_z5a, _z5b, 0x38); \
+    _mm_store_si128((__m128i *)((dstA) + 32), _mm256_castsi256_si128(_z4)); \
+    _mm_store_si128((__m128i *)((dstA) + 40), _mm256_castsi256_si128(_z5)); \
+    _mm_store_si128((__m128i *)((dstB) + 32), _mm256_extracti128_si256(_z4, 1)); \
+    _mm_store_si128((__m128i *)((dstB) + 40), _mm256_extracti128_si256(_z5, 1)); \
+    uint32_t _b45 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z4, _vz), _mm256_cmpeq_epi16(_z5, _vz))); \
     \
     /* z6: (7,2),(7,3),(6,4),(5,5),(4,6),(3,7),(4,7),(5,6) */ \
     __m256i _t60 = _mm256_blend_epi16(_mm256_blend_epi16(r7, r6, 0x10), \
@@ -241,33 +277,15 @@ FJPEG_INLINE __m256i quant_row_avx2(__m256i c, const fjpeg_quant_t *qt, int row)
     __m256i _t71 = _mm256_blend_epi16(r7, r6, 0x80); \
     __m256i _z7b = _mm256_shuffle_epi8(_t71, SHUF16_256(-1,-1,-1,-1,10,11,-1,-1,-1,-1,14,15,12,13,-1,-1)); \
     __m256i _z7  = _mm256_blend_epi16(_mm256_blend_epi16(_z7a, _z7b, 0x64), r7, 0x80); \
-    \
-    _mm_store_si128((__m128i *)((dstA) +  0), _mm256_castsi256_si128(_z0)); \
-    _mm_store_si128((__m128i *)((dstA) +  8), _mm256_castsi256_si128(_z1)); \
-    _mm_store_si128((__m128i *)((dstA) + 16), _mm256_castsi256_si128(_z2)); \
-    _mm_store_si128((__m128i *)((dstA) + 24), _mm256_castsi256_si128(_z3)); \
-    _mm_store_si128((__m128i *)((dstA) + 32), _mm256_castsi256_si128(_z4)); \
-    _mm_store_si128((__m128i *)((dstA) + 40), _mm256_castsi256_si128(_z5)); \
     _mm_store_si128((__m128i *)((dstA) + 48), _mm256_castsi256_si128(_z6)); \
     _mm_store_si128((__m128i *)((dstA) + 56), _mm256_castsi256_si128(_z7)); \
-    \
-    _mm_store_si128((__m128i *)((dstB) +  0), _mm256_extracti128_si256(_z0, 1)); \
-    _mm_store_si128((__m128i *)((dstB) +  8), _mm256_extracti128_si256(_z1, 1)); \
-    _mm_store_si128((__m128i *)((dstB) + 16), _mm256_extracti128_si256(_z2, 1)); \
-    _mm_store_si128((__m128i *)((dstB) + 24), _mm256_extracti128_si256(_z3, 1)); \
-    _mm_store_si128((__m128i *)((dstB) + 32), _mm256_extracti128_si256(_z4, 1)); \
-    _mm_store_si128((__m128i *)((dstB) + 40), _mm256_extracti128_si256(_z5, 1)); \
     _mm_store_si128((__m128i *)((dstB) + 48), _mm256_extracti128_si256(_z6, 1)); \
     _mm_store_si128((__m128i *)((dstB) + 56), _mm256_extracti128_si256(_z7, 1)); \
-    \
-    __m256i _vz  = _mm256_setzero_si256(); \
-    uint32_t _b01 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z0, _vz), _mm256_cmpeq_epi16(_z1, _vz))); \
-    uint32_t _b23 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z2, _vz), _mm256_cmpeq_epi16(_z3, _vz))); \
-    uint32_t _b45 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z4, _vz), _mm256_cmpeq_epi16(_z5, _vz))); \
     uint32_t _b67 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(_z6, _vz), _mm256_cmpeq_epi16(_z7, _vz))); \
-    (nzA) = (uint64_t)(_b01 & 0xFFFFu) | ((uint64_t)(_b23 & 0xFFFFu) << 16) \
+    \
+    (nzA) = ((uint64_t)(_b01 & 0xFFFEu) | _vokA) | ((uint64_t)(_b23 & 0xFFFFu) << 16) \
           | ((uint64_t)(_b45 & 0xFFFFu) << 32) | ((uint64_t)(_b67 & 0xFFFFu) << 48); \
-    (nzB) = (uint64_t)(_b01 >> 16) | ((uint64_t)(_b23 >> 16) << 16) \
+    (nzB) = ((uint64_t)((_b01 >> 16) & 0xFFFEu) | _vokB) | ((uint64_t)(_b23 >> 16) << 16) \
           | ((uint64_t)(_b45 >> 16) << 32) | ((uint64_t)(_b67 >> 16) << 48); \
 } while (0)
 
@@ -340,10 +358,15 @@ static FJPEG_NOINLINE void avx2_fdct_quant_zz_chroma_2blk_batch(
             _mm256_max_epi16(_mm256_abs_epi16(r6), _mm256_abs_epi16(r7)));
         /* All 16 lanes < min_bot_corr iff vmin_bot > bot_max in every lane (movemask == -1) */
         if (FJPEG_LIKELY(_mm256_movemask_epi8(_mm256_cmpgt_epi16(vmin_bot, bot_max)) == -1)) {
-            r0 = quant_row_avx2(r0, qtp, 0);
-            r1 = quant_row_avx2(r1, qtp, 1);
-            r2 = quant_row_avx2(r2, qtp, 2);
-            r3 = quant_row_avx2(r3, qtp, 3);
+            __m256i mg, mo;
+            r0 = quant_row_avx2_m(r0, qtp, 0, &mo);
+            mo = _mm256_and_si256(mo, _mm256_setr_epi16(0,-1,-1,-1,-1,-1,-1,-1, 0,-1,-1,-1,-1,-1,-1,-1));
+            r1 = quant_row_avx2_m(r1, qtp, 1, &mg); mo = _mm256_or_si256(mo, mg);
+            r2 = quant_row_avx2_m(r2, qtp, 2, &mg); mo = _mm256_or_si256(mo, mg);
+            r3 = quant_row_avx2_m(r3, qtp, 3, &mg); mo = _mm256_or_si256(mo, mg);
+            uint32_t vok = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi16(_mm256_set1_epi16(64), mo));
+            uint64_t vokA = (uint64_t)((vok & 0xFFFFu) == 0xFFFFu);
+            uint64_t vokB = (uint64_t)((vok >> 16) == 0xFFFFu);
 
             __m256i z0a = _mm256_shuffle_epi8(r0, SHUF16_256( 0, 1, 2, 3,-1,-1,-1,-1,-1,-1, 4, 5, 6, 7,-1,-1));
             __m256i z0b = _mm256_shuffle_epi8(r1, SHUF16_256(-1,-1,-1,-1, 0, 1,-1,-1, 2, 3,-1,-1,-1,-1, 4, 5));
@@ -390,9 +413,9 @@ static FJPEG_NOINLINE void avx2_fdct_quant_zz_chroma_2blk_batch(
             uint32_t b01 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(z0, vz), _mm256_cmpeq_epi16(z1, vz)));
             uint32_t b23 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_cmpeq_epi16(z2, vz), _mm256_cmpeq_epi16(z3, vz)));
             uint32_t b45 = ~(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_set1_epi16(-1), _mm256_cmpeq_epi16(z5, vz)));
-            nz_out[2 * i + 0] = (uint64_t)(b01 & 0xFFFFu) | ((uint64_t)(b23 & 0xFFFFu) << 16)
+            nz_out[2 * i + 0] = ((uint64_t)(b01 & 0xFFFEu) | vokA) | ((uint64_t)(b23 & 0xFFFFu) << 16)
                               | ((uint64_t)(b45 & 0xFFFFu) << 32) | ((uint64_t)(r3A7 != 0) << 53);
-            nz_out[2 * i + 1] = (uint64_t)(b01 >> 16) | ((uint64_t)(b23 >> 16) << 16)
+            nz_out[2 * i + 1] = ((uint64_t)((b01 >> 16) & 0xFFFEu) | vokB) | ((uint64_t)(b23 >> 16) << 16)
                               | ((uint64_t)(b45 >> 16) << 32) | ((uint64_t)(r3B7 != 0) << 53);
         } else {
             AVX2_QUANT_ZZ_NZMASK_2X_BODY(r0, r1, r2, r3, r4, r5, r6, r7, qtp,
@@ -470,6 +493,17 @@ static FJPEG_NOINLINE void avx2_gray_fdct_quant_zz_batch(
  *       -Cb     = (mulhi_s16(RG, 22118) - BG + 1) >> 1                [1x vpmulhw! ZERO 32-bit!]
  *       -Cr     = (mulhi_s16(BG, 10658) - RG + 1) >> 1                [1x vpmulhw! ZERO 32-bit!]
  */
+/* Memory-folded 32B shuffle masks -> eliminates 6 YMM constant spills in avx2_color_batch_*! */
+#define REP2_16(b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,b10,b11,b12,b13,b14,b15) \
+    b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,b10,b11,b12,b13,b14,b15, \
+    b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,b10,b11,b12,b13,b14,b15
+static FJPEG_ALIGN(32) const int8_t shuf256_rL[32] = { REP2_16( 0,-1, 3,-1, 6,-1, 9,-1,12,-1,-1,-1,-1,-1,-1,-1) };
+static FJPEG_ALIGN(32) const int8_t shuf256_rR[32] = { REP2_16(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 7,-1,10,-1,13,-1) };
+static FJPEG_ALIGN(32) const int8_t shuf256_gL[32] = { REP2_16( 1,-1, 4,-1, 7,-1,10,-1,13,-1,-1,-1,-1,-1,-1,-1) };
+static FJPEG_ALIGN(32) const int8_t shuf256_gR[32] = { REP2_16(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 8,-1,11,-1,14,-1) };
+static FJPEG_ALIGN(32) const int8_t shuf256_bL[32] = { REP2_16( 2,-1, 5,-1, 8,-1,11,-1,14,-1,-1,-1,-1,-1,-1,-1) };
+static FJPEG_ALIGN(32) const int8_t shuf256_bR[32] = { REP2_16(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 9,-1,12,-1,15,-1) };
+
 FJPEG_INLINE void avx2_rgb16_to_yncc_4mul(
     const uint8_t *s,
     __m256i *out_y,
@@ -483,14 +517,14 @@ FJPEG_INLINE void avx2_rgb16_to_yncc_4mul(
     __m256i pR = _mm256_blend_epi32(m, b1, 0xF0);               /* [8..23  | 32..47] */
 
     __m256i R = _mm256_or_si256(
-        _mm256_shuffle_epi8(pL, SHUF16_256( 0,-1, 3,-1, 6,-1, 9,-1,12,-1,-1,-1,-1,-1,-1,-1)),
-        _mm256_shuffle_epi8(pR, SHUF16_256(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 7,-1,10,-1,13,-1)));
+        _mm256_shuffle_epi8(pL, _mm256_load_si256((const __m256i *)shuf256_rL)),
+        _mm256_shuffle_epi8(pR, _mm256_load_si256((const __m256i *)shuf256_rR)));
     __m256i G = _mm256_or_si256(
-        _mm256_shuffle_epi8(pL, SHUF16_256( 1,-1, 4,-1, 7,-1,10,-1,13,-1,-1,-1,-1,-1,-1,-1)),
-        _mm256_shuffle_epi8(pR, SHUF16_256(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 8,-1,11,-1,14,-1)));
+        _mm256_shuffle_epi8(pL, _mm256_load_si256((const __m256i *)shuf256_gL)),
+        _mm256_shuffle_epi8(pR, _mm256_load_si256((const __m256i *)shuf256_gR)));
     __m256i B = _mm256_or_si256(
-        _mm256_shuffle_epi8(pL, SHUF16_256( 2,-1, 5,-1, 8,-1,11,-1,14,-1,-1,-1,-1,-1,-1,-1)),
-        _mm256_shuffle_epi8(pR, SHUF16_256(-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 9,-1,12,-1,15,-1)));
+        _mm256_shuffle_epi8(pL, _mm256_load_si256((const __m256i *)shuf256_bL)),
+        _mm256_shuffle_epi8(pR, _mm256_load_si256((const __m256i *)shuf256_bR)));
 
     __m256i RG = _mm256_sub_epi16(R, G);
     __m256i BG = _mm256_sub_epi16(B, G);
@@ -520,15 +554,14 @@ static FJPEG_NOINLINE void avx2_color_batch_420(
 
     for (int m = 0; m < count; m++) {
         const size_t xoff = (size_t)(mx_start + m) * 48u;
-        int16_t *yp01 = y_pairs[2 * m + 0]; /* [Y0_r | Y1_r] */
-        int16_t *yp23 = y_pairs[2 * m + 1]; /* [Y2_r | Y3_r] */
-        int16_t *cp   = c_pairs[m];         /* [Cb_r | Cr_r] */
+        int16_t *yp01 = y_pairs[2 * m + 0];
+        int16_t *yp23 = y_pairs[2 * m + 1];
+        int16_t *cp   = c_pairs[m];
 
         for (int r = 0; r < 4; r++) {
             __m256i y0, ncb0, ncr0;
             avx2_rgb16_to_yncc_4mul(row_ptrs[2 * r] + xoff, &y0, &ncb0, &ncr0);
             _mm256_store_si256((__m256i *)(yp01 + (2 * r) * 16), y0);
-            /* Pack both Cb & Cr horizontal sums into ONE YMM reg -> ZERO stack spills across row 1! */
             __m256i nc0_h = _mm256_packs_epi32(_mm256_madd_epi16(ncb0, vones16),
                                                _mm256_madd_epi16(ncr0, vones16));
 
@@ -538,7 +571,6 @@ static FJPEG_NOINLINE void avx2_color_batch_420(
             __m256i nc1_h = _mm256_packs_epi32(_mm256_madd_epi16(ncb1, vones16),
                                                _mm256_madd_epi16(ncr1, vones16));
 
-            /* [cb0..3, cr0..3 | cb4..7, cr4..7] -> permute4x64(0xD8) -> [cb0..7 | cr0..7]! */
             __m256i cc = _mm256_srai_epi16(_mm256_sub_epi16(vbias12_16, _mm256_add_epi16(nc0_h, nc1_h)), 2);
             _mm256_store_si256((__m256i *)(cp + r * 16), _mm256_permute4x64_epi64(cc, 0xD8));
         }
@@ -643,7 +675,6 @@ static FJPEG_NOINLINE void huff_batch_ycc_avx2(
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
-    uint8_t *limit = bw->raw_flush_limit;
     const fjpeg_huff_t *hdc_y = &ctx->h_dc_luma;
     const fjpeg_huff_t *hac_y = &ctx->h_ac_luma;
     const fjpeg_huff_t *hdc_c = &ctx->h_dc_chroma;
@@ -652,11 +683,6 @@ static FJPEG_NOINLINE void huff_batch_ycc_avx2(
 
     __asm__ volatile("" : "+r"(y_per_mcu));
     for (int m = 0; m < count; m++) {
-        if (FJPEG_UNLIKELY(raw_ptr >= limit)) {
-            bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
-            fjpeg_bw_flush_raw(bw);
-            raw_ptr = bw->raw_ptr;
-        }
         const int y_base = m * y_per_mcu;
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
@@ -693,15 +719,9 @@ static FJPEG_NOINLINE void huff_batch_gray_avx2(
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
-    uint8_t *limit = bw->raw_flush_limit;
     int dc_y = *p_dc_y;
 
     for (int m = 0; m < count; m++) {
-        if (FJPEG_UNLIKELY(raw_ptr >= limit)) {
-            bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
-            fjpeg_bw_flush_raw(bw);
-            raw_ptr = bw->raw_ptr;
-        }
         fjpeg_huff_encode_block_inline(&bitbuf, &bits, &raw_ptr,
                                        zz_y[m], nz_y[m], &dc_y, hdc_y, hac_y);
     }
@@ -904,10 +924,12 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
     const int full_x = w / mcu_w;
     const int full_y = h / mcu_h;
 
+    const int row_start = st->row_start;
+    const int row_end   = (st->row_end > 0 && st->row_end < mcus_y) ? st->row_end : mcus_y;
     int last_dc_y = 0, last_dc_cb = 0, last_dc_cr = 0;
     int rst_rows = st->restart_in_rows;
     int rst_countdown = rst_rows;
-    int rst_num = 0;
+    int rst_num = st->rst_start & 7;
     fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->ctx->tok_buf : NULL;
 
     FJPEG_ALIGN(64) int16_t y_pairs[AVX2_BATCH_MCUS * 2][128];
@@ -917,7 +939,7 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
     uint64_t nz_y[AVX2_BATCH_MCUS * 4];
     uint64_t nz_c[AVX2_BATCH_MCUS * 2];
 
-    for (int my = 0; my < mcus_y; my++) {
+    for (int my = row_start; my < row_end; my++) {
         if (st->optimize_coding) {
             size_t used = (size_t)(tok_ptr - st->ctx->tok_buf);
             size_t need = used + (size_t)mcus_x * 6u * 66u + 16u;
@@ -943,6 +965,7 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
                 avx2_fdct_quant_zz_2blk_batch((const int16_t (*)[128])y_pairs, cnt * 2, ql, zz_y, nz_y);
                 avx2_fdct_quant_zz_chroma_2blk_batch((const int16_t (*)[128])c_pairs, cnt, qc, zz_c, nz_c);
                 if (!st->optimize_coding) {
+                    if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_ycc_avx2((const int16_t (*)[64])zz_y, nz_y,
                                         (const int16_t (*)[64])zz_c, nz_c, cnt, 4,
                                         st->ctx, st->bw, &last_dc_y, &last_dc_cb, &last_dc_cr);
@@ -966,6 +989,7 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
                 avx2_fdct_quant_zz_2blk_batch((const int16_t (*)[128])y_pairs, cnt, ql, zz_y, nz_y);
                 avx2_fdct_quant_zz_chroma_2blk_batch((const int16_t (*)[128])c_pairs, cnt, qc, zz_c, nz_c);
                 if (!st->optimize_coding) {
+                    if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_ycc_avx2((const int16_t (*)[64])zz_y, nz_y,
                                         (const int16_t (*)[64])zz_c, nz_c, cnt, 2,
                                         st->ctx, st->bw, &last_dc_y, &last_dc_cb, &last_dc_cr);
@@ -989,6 +1013,7 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
                 avx2_fdct_quant_zz_2blk_batch((const int16_t (*)[128])y_pairs, (cnt + 1) >> 1, ql, zz_y, nz_y);
                 avx2_fdct_quant_zz_chroma_2blk_batch((const int16_t (*)[128])c_pairs, cnt, qc, zz_c, nz_c);
                 if (!st->optimize_coding) {
+                    if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_ycc_avx2((const int16_t (*)[64])zz_y, nz_y,
                                         (const int16_t (*)[64])zz_c, nz_c, cnt, 1,
                                         st->ctx, st->bw, &last_dc_y, &last_dc_cb, &last_dc_cr);
@@ -1010,6 +1035,7 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
                 if (cnt > AVX2_BATCH_MCUS * 4) cnt = AVX2_BATCH_MCUS * 4;
                 avx2_gray_fdct_quant_zz_batch(row_ptrs, mx, cnt, ql, zz_y, nz_y);
                 if (!st->optimize_coding) {
+                    if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_gray_avx2((const int16_t (*)[64])zz_y, nz_y, cnt,
                                          &st->ctx->h_dc_luma, &st->ctx->h_ac_luma,
                                          st->bw, &last_dc_y);

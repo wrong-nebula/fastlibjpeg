@@ -14,7 +14,7 @@ else
     SYSROOT_FLAGS :=
 endif
 
-CFLAGS_BASE := -O3 -std=c11 -Wall -Wextra $(SYSROOT_FLAGS) -Iinclude -Isrc
+CFLAGS_BASE := -O3 -std=c11 -Wall -Wextra -pthread $(SYSROOT_FLAGS) -Iinclude -Isrc
 
 ifeq ($(UNAME_S),Darwin)
     JPEG_CFLAGS := $(shell pkg-config --cflags libjpeg 2>/dev/null || echo -I/opt/homebrew/opt/jpeg-turbo/include)

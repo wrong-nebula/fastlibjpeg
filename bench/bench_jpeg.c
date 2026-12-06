@@ -293,15 +293,16 @@ typedef struct {
 } bench_case_t;
 
 int main(int argc, char **argv) {
-    pin_perf_core();
     int iters = 15;
     int warmup = 3;
+    int threads = 1;
     fjpeg_isa_t forced_isa = FJPEG_ISA_AUTO;
     int show_both_x86 = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = atoi(argv[++i]);
         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--isa") == 0 && i + 1 < argc) {
             const char *s = argv[++i];
             if (strcmp(s, "scalar") == 0) forced_isa = FJPEG_ISA_SCALAR;
@@ -312,6 +313,12 @@ int main(int argc, char **argv) {
             show_both_x86 = 1;
         }
     }
+    if (threads < 1) threads = 1;
+#if defined(__APPLE__)
+    pin_perf_core();
+#else
+    if (threads <= 1) pin_perf_core();
+#endif
 
     if (forced_isa == FJPEG_ISA_AUTO) forced_isa = fjpeg_best_isa();
 
@@ -340,8 +347,13 @@ int main(int argc, char **argv) {
     double *t_turbo = (double *)malloc((size_t)iters * sizeof(double));
     double *t_fjpeg = (double *)malloc((size_t)iters * sizeof(double));
 
-    printf("Single-Thread Paired Interleaved Benchmark (ISLOW + RGB24, 0-Diff DCT Exact, ISA=%s, iters=%d)\n",
-           fjpeg_isa_name(forced_isa), iters);
+    if (threads > 1) {
+        printf("Multi-Thread (threads=%d, DRI=1 row) Paired Benchmark (ISLOW + RGB24, 0-Diff DCT Exact, ISA=%s, iters=%d)\n",
+               threads, fjpeg_isa_name(forced_isa), iters);
+    } else {
+        printf("Single-Thread Paired Interleaved Benchmark (ISLOW + RGB24, 0-Diff DCT Exact, ISA=%s, iters=%d)\n",
+               fjpeg_isa_name(forced_isa), iters);
+    }
     printf("%-31s | %11s | %11s | %8s | %9s | %9s | %s\n",
            "Image", "Turbo MP/s", "FJPEG MP/s", "Speedup", "Turbo KB", "FJPEG KB", "Exact");
     printf("--------------------------------+-------------+-------------+----------+-----------+-----------+------------------\n");
@@ -354,17 +366,19 @@ int main(int argc, char **argv) {
         const bench_case_t *c = &cases[ci];
         const uint8_t *src = (c->w == 3840) ? img_4k :
                              (c->ss == FJPEG_SUBSAMP_GRAY) ? img_1080p_gray : img_1080p;
+        const int eff_rst = (threads > 1 && !c->opt && c->rst_rows == 0) ? 1 : c->rst_rows;
 
         fjpeg_params_t p;
         fjpeg_default_params(&p);
         p.quality = c->quality;
         p.subsamp = c->ss;
         p.optimize_coding = c->opt;
-        p.restart_in_rows = c->rst_rows;
+        p.restart_in_rows = eff_rst;
+        p.threads = threads;
         p.isa = forced_isa;
 
         /* Verify correctness FIRST before timing */
-        size_t sz_turbo = encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, c->rst_rows,
+        size_t sz_turbo = encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, eff_rst,
                                                buf_turbo, max_out);
         size_t sz_fjpeg = 0;
         int rc = fjpeg_encode(ctx, src, c->w, c->h, 0, &p, buf_fjpeg, max_out, &sz_fjpeg);
@@ -377,7 +391,7 @@ int main(int argc, char **argv) {
 
         /* Warmup */
         for (int w = 0; w < warmup; w++) {
-            encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, c->rst_rows, buf_turbo, max_out);
+            encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, eff_rst, buf_turbo, max_out);
             fjpeg_encode(ctx, src, c->w, c->h, 0, &p, buf_fjpeg, max_out, &sz_fjpeg);
         }
 
@@ -385,7 +399,7 @@ int main(int argc, char **argv) {
         for (int it = 0; it < iters; it++) {
             if ((it & 1) == 0) {
                 double t0 = now_sec();
-                encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, c->rst_rows, buf_turbo, max_out);
+                encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, eff_rst, buf_turbo, max_out);
                 double t1 = now_sec();
                 fjpeg_encode(ctx, src, c->w, c->h, 0, &p, buf_fjpeg, max_out, &sz_fjpeg);
                 double t2 = now_sec();
@@ -395,7 +409,7 @@ int main(int argc, char **argv) {
                 double t0 = now_sec();
                 fjpeg_encode(ctx, src, c->w, c->h, 0, &p, buf_fjpeg, max_out, &sz_fjpeg);
                 double t1 = now_sec();
-                encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, c->rst_rows, buf_turbo, max_out);
+                encode_libjpeg_turbo(src, c->w, c->h, c->quality, c->ss, c->opt, eff_rst, buf_turbo, max_out);
                 double t2 = now_sec();
                 t_fjpeg[it] = t1 - t0;
                 t_turbo[it] = t2 - t1;
