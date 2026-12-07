@@ -348,7 +348,7 @@ int main(int argc, char **argv) {
     double *t_fjpeg = (double *)malloc((size_t)iters * sizeof(double));
 
     if (threads > 1) {
-        printf("Multi-Thread (threads=%d, DRI=1 row) Paired Benchmark (ISLOW + RGB24, 0-Diff DCT Exact, ISA=%s, iters=%d)\n",
+        printf("Multi-Thread (threads=%d, Zero-DRI byte-exact!) Paired Benchmark (ISLOW + RGB24, 0-Diff DCT Exact, ISA=%s, iters=%d)\n",
                threads, fjpeg_isa_name(forced_isa), iters);
     } else {
         printf("Single-Thread Paired Interleaved Benchmark (ISLOW + RGB24, 0-Diff DCT Exact, ISA=%s, iters=%d)\n",
@@ -366,7 +366,7 @@ int main(int argc, char **argv) {
         const bench_case_t *c = &cases[ci];
         const uint8_t *src = (c->w == 3840) ? img_4k :
                              (c->ss == FJPEG_SUBSAMP_GRAY) ? img_1080p_gray : img_1080p;
-        const int eff_rst = (threads > 1 && !c->opt && c->rst_rows == 0) ? 1 : c->rst_rows;
+        const int eff_rst = c->rst_rows;
 
         fjpeg_params_t p;
         fjpeg_default_params(&p);

@@ -545,6 +545,8 @@ static FJPEG_NOINLINE void avx512_color_batch_420(
         int16_t *cq  = c_quads[m >> 1];/* [m0_Cb | m0_Cr | m1_Cb | m1_Cr] */
 
         for (int r = 0; r < 4; r++) {
+            __builtin_prefetch(row_ptrs[2 * r] + xoff + 384, 0, 1);
+            __builtin_prefetch(row_ptrs[2 * r + 1] + xoff + 384, 0, 1);
             __m512i y0, ncb0, ncr0;
             avx512_rgb32_to_yncc(row_ptrs[2 * r] + xoff, &y0, &ncb0, &ncr0);
             _mm512_store_si512(yq0 + (2 * r) * 32, y0);
@@ -561,6 +563,8 @@ static FJPEG_NOINLINE void avx512_color_batch_420(
             _mm512_store_si512(cq + r * 32, _mm512_permutexvar_epi64(idx_cc, cc));
         }
         for (int r = 0; r < 4; r++) {
+            __builtin_prefetch(row_ptrs[8 + 2 * r] + xoff + 384, 0, 1);
+            __builtin_prefetch(row_ptrs[8 + 2 * r + 1] + xoff + 384, 0, 1);
             __m512i y0, ncb0, ncr0;
             avx512_rgb32_to_yncc(row_ptrs[8 + 2 * r] + xoff, &y0, &ncb0, &ncr0);
             _mm512_store_si512(yq1 + (2 * r) * 32, y0);
@@ -631,6 +635,7 @@ static FJPEG_NOINLINE void avx512_color_batch_422(
         int16_t *yq = y_quads[m >> 1];
         int16_t *cq = c_quads[m >> 1];
         for (int r = 0; r < 8; r++) {
+            __builtin_prefetch(row_ptrs[r] + xoff + 384, 0, 1);
             __m512i y0, ncb0, ncr0;
             avx512_rgb32_to_yncc(row_ptrs[r] + xoff, &y0, &ncb0, &ncr0);
             _mm512_store_si512(yq + r * 32, y0);
@@ -673,6 +678,7 @@ static FJPEG_NOINLINE void avx512_color_batch_444(
         int16_t *cq0 = c_quads[(m >> 1) + 0]; /* [m0_Cb | m0_Cr | m1_Cb | m1_Cr] */
         int16_t *cq1 = c_quads[(m >> 1) + 1]; /* [m2_Cb | m2_Cr | m3_Cb | m3_Cr] */
         for (int r = 0; r < 8; r++) {
+            __builtin_prefetch(row_ptrs[r] + xoff + 384, 0, 1);
             __m512i y03, ncb03, ncr03;
             avx512_rgb32_to_yncc(row_ptrs[r] + xoff, &y03, &ncb03, &ncr03);
             __m512i cb03 = _mm512_sub_epi16(vz, ncb03);
@@ -722,6 +728,12 @@ static FJPEG_NOINLINE void huff_batch_ycc_avx512(
     fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
     int *FJPEG_RESTRICT p_dc_y, int *FJPEG_RESTRICT p_dc_cb, int *FJPEG_RESTRICT p_dc_cr)
 {
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(FJPEG_NO_X64_ASM)
+    fjpeg_huff_batch_ycc_bmi2(zz_y, nz_y, zz_c, nz_c, count, y_per_mcu,
+                              &ctx->h_dc_luma, &ctx->h_ac_luma,
+                              &ctx->h_dc_chroma, &ctx->h_ac_chroma,
+                              bw, p_dc_y, p_dc_cb, p_dc_cr);
+#else
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
@@ -757,6 +769,7 @@ static FJPEG_NOINLINE void huff_batch_ycc_avx512(
 
     bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     *p_dc_y = dc_y; *p_dc_cb = dc_cb; *p_dc_cr = dc_cr;
+#endif
 }
 
 static FJPEG_NOINLINE void huff_batch_gray_avx512(
@@ -766,6 +779,9 @@ static FJPEG_NOINLINE void huff_batch_gray_avx512(
     fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
     int *FJPEG_RESTRICT p_dc_y)
 {
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(FJPEG_NO_X64_ASM)
+    fjpeg_huff_batch_gray_bmi2(zz_y, nz_y, count, hdc_y, hac_y, bw, p_dc_y);
+#else
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
@@ -778,6 +794,7 @@ static FJPEG_NOINLINE void huff_batch_gray_avx512(
 
     bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     *p_dc_y = dc_y;
+#endif
 }
 
 static FJPEG_NOINLINE fjpeg_tok_t *record_batch_ycc_avx512(
@@ -957,7 +974,7 @@ static void encode_edge_mcu_avx512(
 /* ---------------- Main L1-Tiled 3-Stage AVX-512 Scan Encoder ---------------- */
 
 #ifndef AVX512_BATCH_MCUS
-#define AVX512_BATCH_MCUS 4
+#define AVX512_BATCH_MCUS 8
 #endif
 
 void fjpeg_encode_scan_avx512(fjpeg_scan_state_t *st) {
@@ -981,7 +998,7 @@ void fjpeg_encode_scan_avx512(fjpeg_scan_state_t *st) {
     int rst_rows = st->restart_in_rows;
     int rst_countdown = rst_rows;
     int rst_num = st->rst_start & 7;
-    fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->ctx->tok_buf : NULL;
+    fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->tok_buf : NULL;
 
     /* Extra padding slots (+4) so odd-tail quad stores never overrun zz_y / zz_c! */
     FJPEG_ALIGN(64) int16_t y_quads[AVX512_BATCH_MCUS + 2][256];
@@ -993,11 +1010,11 @@ void fjpeg_encode_scan_avx512(fjpeg_scan_state_t *st) {
 
     for (int my = row_start; my < row_end; my++) {
         if (st->optimize_coding) {
-            size_t used = (size_t)(tok_ptr - st->ctx->tok_buf);
+            size_t used = (size_t)(tok_ptr - st->tok_buf);
             size_t need = used + (size_t)mcus_x * 6u * 66u + 16u;
-            if (need > st->ctx->tok_cap) {
-                fjpeg_ensure_tok_cap(st->ctx, need);
-                tok_ptr = st->ctx->tok_buf + used;
+            if (need > st->tok_cap) {
+                fjpeg_scan_ensure_tok(st, need);
+                tok_ptr = st->tok_buf + used;
             }
         }
 
@@ -1119,8 +1136,11 @@ void fjpeg_encode_scan_avx512(fjpeg_scan_state_t *st) {
         }
     }
 
+    st->last_dc_y = last_dc_y;
+    st->last_dc_cb = last_dc_cb;
+    st->last_dc_cr = last_dc_cr;
     if (st->optimize_coding) {
-        st->n_toks = (size_t)(tok_ptr - st->ctx->tok_buf);
+        st->n_toks = (size_t)(tok_ptr - st->tok_buf);
     }
 }
 

@@ -219,6 +219,23 @@ uint8_t *fjpeg_stuff_ff_neon(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
 #if defined(__x86_64__) || defined(_M_X64)
 uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
 uint8_t *fjpeg_stuff_ff_avx512(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
+uint8_t *fjpeg_stuff_ff_shifted_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t **p_src, const uint8_t *end, uint32_t s);
+#if defined(__x86_64__) && !defined(_WIN32)
+void fjpeg_huff_batch_ycc_bmi2(
+    const int16_t (*FJPEG_RESTRICT zz_y)[64], const uint64_t *FJPEG_RESTRICT nz_y,
+    const int16_t (*FJPEG_RESTRICT zz_c)[64], const uint64_t *FJPEG_RESTRICT nz_c,
+    int count, int y_per_mcu,
+    const fjpeg_huff_t *hdc_y, const fjpeg_huff_t *hac_y,
+    const fjpeg_huff_t *hdc_c, const fjpeg_huff_t *hac_c,
+    fjpeg_bitwriter_t *bw,
+    int *p_dc_y, int *p_dc_cb, int *p_dc_cr);
+void fjpeg_huff_batch_gray_bmi2(
+    const int16_t (*FJPEG_RESTRICT zz_y)[64], const uint64_t *FJPEG_RESTRICT nz_y,
+    int count,
+    const fjpeg_huff_t *hdc_y, const fjpeg_huff_t *hac_y,
+    fjpeg_bitwriter_t *bw,
+    int *p_dc_y);
+#endif
 #endif
 
 /* Lightweight value-copied state for cold slow-block fallback (keeps hot bitbuf/bits/raw_ptr in SSA regs!) */
@@ -278,7 +295,15 @@ void fjpeg_huff_emit_tokens(
     const fjpeg_huff_t *h_dc_c,
     const fjpeg_huff_t *h_ac_c);
 
-/* Backend scan encoders (encode all MCU rows; either directly to `bw` or into `ctx->tok_buf` for opt) */
+void fjpeg_bw_flush_complete_bytes(fjpeg_bitwriter_t *bw);
+void fjpeg_bw_append_raw_shifted(
+    fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
+    const uint8_t *FJPEG_RESTRICT src,
+    size_t len,
+    uint64_t tail_buf,
+    uint32_t tail_bits);
+
+/* Backend scan encoders (encode all MCU rows; either directly to `bw` or into `tok_buf` for opt) */
 typedef struct {
     fjpeg_ctx_t *ctx;
     const uint8_t *src;
@@ -292,13 +317,20 @@ typedef struct {
     int row_end;     /* Exclusive ending MCU row (0 = full mcus_y) */
     int rst_start;   /* Starting RST marker index (0..7) for this slice */
     fjpeg_bitwriter_t *bw;
-    /* For 2-pass optimal Huffman: */
+    /* For 2-pass optimal Huffman (per-slice or ctx->tok_buf): */
+    fjpeg_tok_t *tok_buf;
+    size_t tok_cap;
     size_t n_toks;
+    int last_dc_y;
+    int last_dc_cb;
+    int last_dc_cr;
     uint64_t freq_dc_y[257];
     uint64_t freq_ac_y[257];
     uint64_t freq_dc_c[257];
     uint64_t freq_ac_c[257];
 } fjpeg_scan_state_t;
+
+int fjpeg_scan_ensure_tok(fjpeg_scan_state_t *st, size_t need);
 
 void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st);
 

@@ -28,7 +28,7 @@ typedef struct {
     fjpeg_subsamp_t subsamp;/* 420, 422, 444, or GRAY */
     int optimize_coding;    /* 0 = Annex K single-pass, 1 = 2-pass optimal Huffman */
     int restart_in_rows;    /* 0 = none, >0 = DRI every N MCU rows */
-    int threads;            /* 1 = single-thread (default), >1 = multi-thread when restart_in_rows > 0 */
+    int threads;            /* 1 = single-thread (default), >1 = byte-identical MT (both rst=0 and rst>0, std & opt) */
     fjpeg_isa_t isa;        /* AUTO or explicit backend */
 } fjpeg_params_t;
 

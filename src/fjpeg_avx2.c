@@ -48,6 +48,38 @@ uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
     return dst;
 }
 
+/* Fused AVX2 32-byte bit-shifted 0xFF byte-stuffer (for zero-DRI multi-threaded stitching) */
+uint8_t *fjpeg_stuff_ff_shifted_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t **p_src,
+                                     const uint8_t *end, uint32_t s) {
+    const uint8_t *src = *p_src;
+    const __m128i v_rsh = _mm_cvtsi32_si128((int)s);
+    const __m128i v_lsh = _mm_cvtsi32_si128((int)(8u - s));
+    const __m256i m_lo  = _mm256_set1_epi8((char)(0xFFu >> s));
+    const __m256i m_hi  = _mm256_set1_epi8((char)((0xFFu << (8u - s)) & 0xFFu));
+    const __m256i vff   = _mm256_set1_epi8((char)0xFF);
+
+    while (src + 32 <= end) {
+        __m256i cur  = _mm256_loadu_si256((const __m256i *)src);
+        __m256i prev = _mm256_loadu_si256((const __m256i *)(src - 1));
+        __m256i lo   = _mm256_and_si256(_mm256_srl_epi16(cur, v_rsh), m_lo);
+        __m256i hi   = _mm256_and_si256(_mm256_sll_epi16(prev, v_lsh), m_hi);
+        __m256i out  = _mm256_or_si256(lo, hi);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(out, vff));
+        _mm256_storeu_si256((__m256i *)dst, out);
+        if (FJPEG_LIKELY(mask == 0)) {
+            dst += 32;
+            src += 32;
+        } else {
+            int k = __builtin_ctz(mask);
+            dst[k + 1] = 0x00;
+            dst += k + 2;
+            src += k + 1;
+        }
+    }
+    *p_src = src;
+    return dst;
+}
+
 /* ---------------- AVX2 2-Block Parallel In-Lane 8x8 Transpose ---------------- */
 
 #define AVX2_TRANSPOSE_2X_8X8_S16(r0, r1, r2, r3, r4, r5, r6, r7) do { \
@@ -559,6 +591,8 @@ static FJPEG_NOINLINE void avx2_color_batch_420(
         int16_t *cp   = c_pairs[m];
 
         for (int r = 0; r < 4; r++) {
+            __builtin_prefetch(row_ptrs[2 * r] + xoff + 256, 0, 1);
+            __builtin_prefetch(row_ptrs[2 * r + 1] + xoff + 256, 0, 1);
             __m256i y0, ncb0, ncr0;
             avx2_rgb16_to_yncc_4mul(row_ptrs[2 * r] + xoff, &y0, &ncb0, &ncr0);
             _mm256_store_si256((__m256i *)(yp01 + (2 * r) * 16), y0);
@@ -575,6 +609,8 @@ static FJPEG_NOINLINE void avx2_color_batch_420(
             _mm256_store_si256((__m256i *)(cp + r * 16), _mm256_permute4x64_epi64(cc, 0xD8));
         }
         for (int r = 0; r < 4; r++) {
+            __builtin_prefetch(row_ptrs[8 + 2 * r] + xoff + 256, 0, 1);
+            __builtin_prefetch(row_ptrs[8 + 2 * r + 1] + xoff + 256, 0, 1);
             __m256i y0, ncb0, ncr0;
             avx2_rgb16_to_yncc_4mul(row_ptrs[8 + 2 * r] + xoff, &y0, &ncb0, &ncr0);
             _mm256_store_si256((__m256i *)(yp23 + (2 * r) * 16), y0);
@@ -606,6 +642,7 @@ static FJPEG_NOINLINE void avx2_color_batch_422(
         int16_t *yp = y_pairs[m];
         int16_t *cp = c_pairs[m];
         for (int r = 0; r < 8; r++) {
+            __builtin_prefetch(row_ptrs[r] + xoff + 256, 0, 1);
             __m256i y0, ncb0, ncr0;
             avx2_rgb16_to_yncc_4mul(row_ptrs[r] + xoff, &y0, &ncb0, &ncr0);
             _mm256_store_si256((__m256i *)(yp + r * 16), y0);
@@ -631,6 +668,7 @@ static FJPEG_NOINLINE void avx2_color_batch_444(
         int16_t *cp0 = c_pairs[m + 0];
         int16_t *cp1 = c_pairs[m + 1];
         for (int r = 0; r < 8; r++) {
+            __builtin_prefetch(row_ptrs[r] + xoff + 256, 0, 1);
             __m256i y01, ncb01, ncr01;
             avx2_rgb16_to_yncc_4mul(row_ptrs[r] + xoff, &y01, &ncb01, &ncr01);
             __m256i cb01 = _mm256_sub_epi16(vz, ncb01);
@@ -672,6 +710,12 @@ static FJPEG_NOINLINE void huff_batch_ycc_avx2(
     fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
     int *FJPEG_RESTRICT p_dc_y, int *FJPEG_RESTRICT p_dc_cb, int *FJPEG_RESTRICT p_dc_cr)
 {
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(FJPEG_NO_X64_ASM)
+    fjpeg_huff_batch_ycc_bmi2(zz_y, nz_y, zz_c, nz_c, count, y_per_mcu,
+                              &ctx->h_dc_luma, &ctx->h_ac_luma,
+                              &ctx->h_dc_chroma, &ctx->h_ac_chroma,
+                              bw, p_dc_y, p_dc_cb, p_dc_cr);
+#else
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
@@ -707,6 +751,7 @@ static FJPEG_NOINLINE void huff_batch_ycc_avx2(
 
     bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     *p_dc_y = dc_y; *p_dc_cb = dc_cb; *p_dc_cr = dc_cr;
+#endif
 }
 
 static FJPEG_NOINLINE void huff_batch_gray_avx2(
@@ -716,6 +761,9 @@ static FJPEG_NOINLINE void huff_batch_gray_avx2(
     fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
     int *FJPEG_RESTRICT p_dc_y)
 {
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(FJPEG_NO_X64_ASM)
+    fjpeg_huff_batch_gray_bmi2(zz_y, nz_y, count, hdc_y, hac_y, bw, p_dc_y);
+#else
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
@@ -728,6 +776,7 @@ static FJPEG_NOINLINE void huff_batch_gray_avx2(
 
     bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     *p_dc_y = dc_y;
+#endif
 }
 
 static FJPEG_NOINLINE fjpeg_tok_t *record_batch_ycc_avx2(
@@ -906,7 +955,7 @@ static void encode_edge_mcu_avx2(
 /* ---------------- Main L1-Tiled 3-Stage AVX2 Scan Encoder ---------------- */
 
 #ifndef AVX2_BATCH_MCUS
-#define AVX2_BATCH_MCUS 4
+#define AVX2_BATCH_MCUS 8
 #endif
 
 void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
@@ -930,7 +979,7 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
     int rst_rows = st->restart_in_rows;
     int rst_countdown = rst_rows;
     int rst_num = st->rst_start & 7;
-    fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->ctx->tok_buf : NULL;
+    fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->tok_buf : NULL;
 
     FJPEG_ALIGN(64) int16_t y_pairs[AVX2_BATCH_MCUS * 2][128];
     FJPEG_ALIGN(64) int16_t c_pairs[AVX2_BATCH_MCUS][128];
@@ -941,11 +990,11 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
 
     for (int my = row_start; my < row_end; my++) {
         if (st->optimize_coding) {
-            size_t used = (size_t)(tok_ptr - st->ctx->tok_buf);
+            size_t used = (size_t)(tok_ptr - st->tok_buf);
             size_t need = used + (size_t)mcus_x * 6u * 66u + 16u;
-            if (need > st->ctx->tok_cap) {
-                fjpeg_ensure_tok_cap(st->ctx, need);
-                tok_ptr = st->ctx->tok_buf + used;
+            if (need > st->tok_cap) {
+                fjpeg_scan_ensure_tok(st, need);
+                tok_ptr = st->tok_buf + used;
             }
         }
 
@@ -1063,8 +1112,11 @@ void fjpeg_encode_scan_avx2(fjpeg_scan_state_t *st) {
         }
     }
 
+    st->last_dc_y = last_dc_y;
+    st->last_dc_cb = last_dc_cb;
+    st->last_dc_cr = last_dc_cr;
     if (st->optimize_coding) {
-        st->n_toks = (size_t)(tok_ptr - st->ctx->tok_buf);
+        st->n_toks = (size_t)(tok_ptr - st->tok_buf);
     }
 }
 
