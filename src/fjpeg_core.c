@@ -237,12 +237,9 @@ static int ijg_quality_scaling(int quality) {
     return 200 - quality * 2;
 }
 
-static void init_one_quant(fjpeg_quant_t *qt, const uint8_t basic[64], int scale_factor) {
+void fjpeg_init_quant_raw(fjpeg_quant_t *qt, const uint8_t raw[64]) {
     for (int i = 0; i < 64; i++) {
-        long temp = ((long)basic[i] * scale_factor + 50L) / 100L;
-        if (temp <= 0L) temp = 1L;
-        if (temp > 255L) temp = 255L;
-        uint16_t q = (uint16_t)temp;
+        uint16_t q = (uint16_t)(raw[i] ? raw[i] : 1u);
         qt->qval[i] = q;
 
         /* Divisor for ISLOW FDCT output is d = 8 * q (range 8..2040).
@@ -336,6 +333,17 @@ static void init_one_quant(fjpeg_quant_t *qt, const uint8_t basic[64], int scale
         qt->scale_zz[k]     = qt->scale[ni];
         qt->neg_shift_zz[k] = qt->neg_shift[ni];
     }
+}
+
+static void init_one_quant(fjpeg_quant_t *qt, const uint8_t basic[64], int scale_factor) {
+    uint8_t scaled[64];
+    for (int i = 0; i < 64; i++) {
+        long temp = ((long)basic[i] * scale_factor + 50L) / 100L;
+        if (temp <= 0L) temp = 1L;
+        if (temp > 255L) temp = 255L;
+        scaled[i] = (uint8_t)temp;
+    }
+    fjpeg_init_quant_raw(qt, scaled);
 }
 
 void fjpeg_init_quant_tables(fjpeg_quant_t *ql, fjpeg_quant_t *qc, int quality) {
@@ -497,12 +505,15 @@ void fjpeg_gen_optimal_huff(fjpeg_huff_t *ht, const uint64_t freq_in[257]) {
 /* ---------------- Context management ---------------- */
 
 void fjpeg_default_params(fjpeg_params_t *p) {
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
     p->quality = 85;
     p->subsamp = FJPEG_SUBSAMP_420;
     p->optimize_coding = 0;
     p->restart_in_rows = 0;
     p->threads = 1;
     p->isa = FJPEG_ISA_AUTO;
+    p->pixfmt = FJPEG_PIXFMT_AUTO;
 }
 
 fjpeg_ctx_t *fjpeg_ctx_create(void) {
@@ -554,8 +565,16 @@ int fjpeg_scan_ensure_tok(fjpeg_scan_state_t *st, size_t need) {
 }
 
 size_t fjpeg_max_output_size(int width, int height, fjpeg_subsamp_t subsamp) {
+    if (width <= 0 || width > FJPEG_MAX_DIMENSION ||
+        height <= 0 || height > FJPEG_MAX_DIMENSION) {
+        return 0;
+    }
+    if (subsamp < FJPEG_SUBSAMP_420 || subsamp > FJPEG_SUBSAMP_GRAY) {
+        return 0;
+    }
     size_t npix = (size_t)width * (size_t)height;
     size_t mult = (subsamp == FJPEG_SUBSAMP_GRAY) ? 2u : 4u;
+    if (npix > (SIZE_MAX - 65536u) / mult) return 0;
     return npix * mult + 65536u;
 }
 
@@ -583,6 +602,17 @@ static uint8_t *write_app0_jfif(uint8_t *p) {
     };
     memcpy(p, jfif, sizeof(jfif));
     return p + sizeof(jfif);
+}
+
+static uint8_t *write_custom_marker(uint8_t *p, const fjpeg_marker_t *mk) {
+    *p++ = 0xFF;
+    *p++ = mk->marker;
+    p = put_be16(p, (uint16_t)(mk->length + 2u));
+    if (mk->length > 0) {
+        memcpy(p, mk->data, mk->length);
+        p += mk->length;
+    }
+    return p;
 }
 
 static uint8_t *write_dqt(uint8_t *p, int tbl_id, const fjpeg_quant_t *qt) {
@@ -812,6 +842,7 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
     const int h = st->height;
     const int stride = st->stride;
     const fjpeg_subsamp_t ss = st->subsamp;
+    const fjpeg_pixfmt_t pixfmt = st->pixfmt;
     const fjpeg_quant_t *ql = &st->ctx->q_luma;
     const fjpeg_quant_t *qc = &st->ctx->q_chroma;
 
@@ -823,8 +854,11 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
     const int row_start = st->row_start;
     const int row_end   = (st->row_end > 0 && st->row_end < mcus_y) ? st->row_end : mcus_y;
     int last_dc_y = 0, last_dc_cb = 0, last_dc_cr = 0;
-    int rst_rows = st->restart_in_rows;
+    const int rst_rows = st->restart_in_rows;
+    const int rst_mcu_interval = st->restart_mcu_interval;
+    const uint64_t total_mcus = (uint64_t)mcus_x * (uint64_t)mcus_y;
     int rst_countdown = rst_rows;
+    int rst_mcu_rem = rst_mcu_interval;
     int rst_num = st->rst_start & 7;
     fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->tok_buf : NULL;
 
@@ -836,8 +870,8 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
     for (int my = row_start; my < row_end; my++) {
         if (st->optimize_coding) {
             size_t used = (size_t)(tok_ptr - st->tok_buf);
-            /* Worst case per MCU row: mcus_x * 6 blocks * 65 tokens + 1 restart */
-            size_t need = used + (size_t)mcus_x * 6u * 66u + 16u;
+            /* Worst case per MCU row: mcus_x * (6 blocks * 65 tokens + 1 restart) */
+            size_t need = used + (size_t)mcus_x * (6u * 66u + 1u) + 16u;
             if (need > st->tok_cap) {
                 fjpeg_scan_ensure_tok(st, need);
                 tok_ptr = st->tok_buf + used;
@@ -845,6 +879,7 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
         }
 
         const int base_y = my * mcu_h;
+        uint64_t cur_mcu = (uint64_t)my * (uint64_t)mcus_x;
         for (int mx = 0; mx < mcus_x; mx++) {
             const int base_x = mx * mcu_w;
             if (ss == FJPEG_SUBSAMP_GRAY) {
@@ -864,8 +899,9 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
                     const uint8_t *row = st->src + (size_t)sy * (size_t)stride;
                     for (int c = 0; c < 8; c++) {
                         int sx = base_x + c; if (sx >= w) sx = w - 1;
-                        const uint8_t *px = row + sx * 3;
-                        rgb_to_ycc_pixel(px[0], px[1], px[2],
+                        uint8_t pr, pg, pb;
+                        fjpeg_load_rgb_px(row, sx, pixfmt, &pr, &pg, &pb);
+                        rgb_to_ycc_pixel(pr, pg, pb,
                                          &y_blk[0][r * 8 + c], &cb_blk[r * 8 + c], &cr_blk[r * 8 + c]);
                     }
                 }
@@ -883,8 +919,11 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
                         int sx0 = base_x + 2 * c;     if (sx0 >= w) sx0 = w - 1;
                         int sx1 = base_x + 2 * c + 1; if (sx1 >= w) sx1 = w - 1;
                         int16_t y0, cb0, cr0, y1, cb1, cr1;
-                        rgb_to_ycc_pixel(row[sx0*3], row[sx0*3+1], row[sx0*3+2], &y0, &cb0, &cr0);
-                        rgb_to_ycc_pixel(row[sx1*3], row[sx1*3+1], row[sx1*3+2], &y1, &cb1, &cr1);
+                        uint8_t r0, g0, b0, r1, g1, b1;
+                        fjpeg_load_rgb_px(row, sx0, pixfmt, &r0, &g0, &b0);
+                        fjpeg_load_rgb_px(row, sx1, pixfmt, &r1, &g1, &b1);
+                        rgb_to_ycc_pixel(r0, g0, b0, &y0, &cb0, &cr0);
+                        rgb_to_ycc_pixel(r1, g1, b1, &y1, &cb1, &cr1);
                         int bx = 2 * c;
                         if (bx < 8) {
                             y_blk[0][r * 8 + bx]     = y0;
@@ -929,10 +968,15 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
                         int sx1 = base_x + 2 * c + 1; if (sx1 >= w) sx1 = w - 1;
                         int16_t y00, cb00, cr00, y01, cb01, cr01;
                         int16_t y10, cb10, cr10, y11, cb11, cr11;
-                        rgb_to_ycc_pixel(row0[sx0*3], row0[sx0*3+1], row0[sx0*3+2], &y00, &cb00, &cr00);
-                        rgb_to_ycc_pixel(row0[sx1*3], row0[sx1*3+1], row0[sx1*3+2], &y01, &cb01, &cr01);
-                        rgb_to_ycc_pixel(row1[sx0*3], row1[sx0*3+1], row1[sx0*3+2], &y10, &cb10, &cr10);
-                        rgb_to_ycc_pixel(row1[sx1*3], row1[sx1*3+1], row1[sx1*3+2], &y11, &cb11, &cr11);
+                        uint8_t r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11;
+                        fjpeg_load_rgb_px(row0, sx0, pixfmt, &r00, &g00, &b00);
+                        fjpeg_load_rgb_px(row0, sx1, pixfmt, &r01, &g01, &b01);
+                        fjpeg_load_rgb_px(row1, sx0, pixfmt, &r10, &g10, &b10);
+                        fjpeg_load_rgb_px(row1, sx1, pixfmt, &r11, &g11, &b11);
+                        rgb_to_ycc_pixel(r00, g00, b00, &y00, &cb00, &cr00);
+                        rgb_to_ycc_pixel(r01, g01, b01, &y01, &cb01, &cr01);
+                        rgb_to_ycc_pixel(r10, g10, b10, &y10, &cb10, &cr10);
+                        rgb_to_ycc_pixel(r11, g11, b11, &y11, &cb11, &cr11);
                         int bx = 2 * c;
                         int bi = y_bi + (bx >= 8 ? 1 : 0);
                         int bc = bx & 7;
@@ -968,6 +1012,24 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
                 emit_or_record_block(st, zz, nz, &last_dc_cb, 1, &tok_ptr);
                 fdct_islow_quant_zz_scalar(cr_blk, qc, zz, &nz);
                 emit_or_record_block(st, zz, nz, &last_dc_cr, 1, &tok_ptr);
+            }
+
+            cur_mcu++;
+            if (FJPEG_UNLIKELY(rst_mcu_interval > 0)) {
+                if (--rst_mcu_rem == 0) {
+                    rst_mcu_rem = rst_mcu_interval;
+                    if (cur_mcu < total_mcus) {
+                        last_dc_y = 0;
+                        last_dc_cb = 0;
+                        last_dc_cr = 0;
+                        if (!st->optimize_coding) {
+                            fjpeg_bw_emit_restart(st->bw, rst_num);
+                        } else {
+                            *tok_ptr++ = FJPEG_TOK_MAKE_RST(rst_num);
+                        }
+                        rst_num = (rst_num + 1) & 7;
+                    }
+                }
             }
         }
 
@@ -1076,6 +1138,7 @@ static void quant_first_mcu_and_measure(fjpeg_mt_worker_t *w) {
     const fjpeg_ctx_t *ctx = st->ctx;
     const int width = st->width, height = st->height, stride = st->stride;
     const fjpeg_subsamp_t ss = st->subsamp;
+    const fjpeg_pixfmt_t pixfmt = st->pixfmt;
     const fjpeg_quant_t *ql = &ctx->q_luma;
     const fjpeg_quant_t *qc = &ctx->q_chroma;
     const int my = st->row_start;
@@ -1104,8 +1167,9 @@ static void quant_first_mcu_and_measure(fjpeg_mt_worker_t *w) {
             const uint8_t *row = st->src + (size_t)sy * (size_t)stride;
             for (int c = 0; c < 8; c++) {
                 int sx = c; if (sx >= width) sx = width - 1;
-                const uint8_t *px = row + sx * 3;
-                rgb_to_ycc_pixel(px[0], px[1], px[2],
+                uint8_t pr, pg, pb;
+                fjpeg_load_rgb_px(row, sx, pixfmt, &pr, &pg, &pb);
+                rgb_to_ycc_pixel(pr, pg, pb,
                                  &y_blk[0][r * 8 + c], &cb_blk[r * 8 + c], &cr_blk[r * 8 + c]);
             }
         }
@@ -1122,8 +1186,11 @@ static void quant_first_mcu_and_measure(fjpeg_mt_worker_t *w) {
                 int sx0 = 2 * c;     if (sx0 >= width) sx0 = width - 1;
                 int sx1 = 2 * c + 1; if (sx1 >= width) sx1 = width - 1;
                 int16_t y0, cb0, cr0, y1, cb1, cr1;
-                rgb_to_ycc_pixel(row[sx0*3], row[sx0*3+1], row[sx0*3+2], &y0, &cb0, &cr0);
-                rgb_to_ycc_pixel(row[sx1*3], row[sx1*3+1], row[sx1*3+2], &y1, &cb1, &cr1);
+                uint8_t r0, g0, b0, r1, g1, b1;
+                fjpeg_load_rgb_px(row, sx0, pixfmt, &r0, &g0, &b0);
+                fjpeg_load_rgb_px(row, sx1, pixfmt, &r1, &g1, &b1);
+                rgb_to_ycc_pixel(r0, g0, b0, &y0, &cb0, &cr0);
+                rgb_to_ycc_pixel(r1, g1, b1, &y1, &cb1, &cr1);
                 int bx = 2 * c;
                 if (bx < 8) {
                     y_blk[0][r * 8 + bx]     = y0;
@@ -1166,10 +1233,15 @@ static void quant_first_mcu_and_measure(fjpeg_mt_worker_t *w) {
                 int sx1 = 2 * c + 1; if (sx1 >= width) sx1 = width - 1;
                 int16_t y00, cb00, cr00, y01, cb01, cr01;
                 int16_t y10, cb10, cr10, y11, cb11, cr11;
-                rgb_to_ycc_pixel(row0[sx0*3], row0[sx0*3+1], row0[sx0*3+2], &y00, &cb00, &cr00);
-                rgb_to_ycc_pixel(row0[sx1*3], row0[sx1*3+1], row0[sx1*3+2], &y01, &cb01, &cr01);
-                rgb_to_ycc_pixel(row1[sx0*3], row1[sx0*3+1], row1[sx0*3+2], &y10, &cb10, &cr10);
-                rgb_to_ycc_pixel(row1[sx1*3], row1[sx1*3+1], row1[sx1*3+2], &y11, &cb11, &cr11);
+                uint8_t r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11;
+                fjpeg_load_rgb_px(row0, sx0, pixfmt, &r00, &g00, &b00);
+                fjpeg_load_rgb_px(row0, sx1, pixfmt, &r01, &g01, &b01);
+                fjpeg_load_rgb_px(row1, sx0, pixfmt, &r10, &g10, &b10);
+                fjpeg_load_rgb_px(row1, sx1, pixfmt, &r11, &g11, &b11);
+                rgb_to_ycc_pixel(r00, g00, b00, &y00, &cb00, &cr00);
+                rgb_to_ycc_pixel(r01, g01, b01, &y01, &cb01, &cr01);
+                rgb_to_ycc_pixel(r10, g10, b10, &y10, &cb10, &cr10);
+                rgb_to_ycc_pixel(r11, g11, b11, &y11, &cb11, &cr11);
                 int bx = 2 * c;
                 int bi = y_bi + (bx >= 8 ? 1 : 0);
                 int bc = bx & 7;
@@ -1408,6 +1480,15 @@ static void fixup_dc_tok(fjpeg_tok_t *tok_slot, uint64_t freq_dc[257], int prev_
     *tok_slot = FJPEG_TOK_MAKE(tbl_id, new_nbits, new_extra);
 }
 
+static int gcd_int(int a, int b) {
+    while (b != 0) {
+        int t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
 /* ---------------- Public Encode Entrypoint ---------------- */
 
 int fjpeg_encode(
@@ -1421,22 +1502,124 @@ int fjpeg_encode(
     size_t out_cap,
     size_t *out_size)
 {
-    if (!ctx || !src || !params || !out_buf || !out_size || width <= 0 || height <= 0) {
+    if (!ctx || !src || !params || !out_buf || !out_size) {
         return -1;
     }
-    if (out_cap < 1024) return -2;
+    if (width <= 0 || width > FJPEG_MAX_DIMENSION ||
+        height <= 0 || height > FJPEG_MAX_DIMENSION) {
+        return -1;
+    }
 
     const fjpeg_subsamp_t ss = params->subsamp;
-    if (stride <= 0) {
-        stride = (ss == FJPEG_SUBSAMP_GRAY) ? width : width * 3;
+    if (ss < FJPEG_SUBSAMP_420 || ss > FJPEG_SUBSAMP_GRAY) {
+        return -1;
     }
+
+    fjpeg_pixfmt_t pixfmt = params->pixfmt;
+    if (pixfmt == FJPEG_PIXFMT_AUTO) {
+        pixfmt = (ss == FJPEG_SUBSAMP_GRAY) ? FJPEG_PIXFMT_GRAY8 : FJPEG_PIXFMT_RGB24;
+    }
+    if (ss == FJPEG_SUBSAMP_GRAY) {
+        if (pixfmt != FJPEG_PIXFMT_GRAY8) return -1;
+    } else {
+        if (pixfmt != FJPEG_PIXFMT_RGB24 && pixfmt != FJPEG_PIXFMT_BGR24 &&
+            pixfmt != FJPEG_PIXFMT_RGBA  && pixfmt != FJPEG_PIXFMT_BGRA) {
+            return -1;
+        }
+    }
+    const int bpp = (pixfmt == FJPEG_PIXFMT_GRAY8) ? 1 :
+                    (pixfmt == FJPEG_PIXFMT_RGBA || pixfmt == FJPEG_PIXFMT_BGRA) ? 4 : 3;
+
+    if (stride < 0) return -1;
+    const int min_stride = width * bpp;
+    if (stride == 0) {
+        stride = min_stride;
+    } else if (stride < min_stride) {
+        return -1;
+    }
+
+    if (params->isa < FJPEG_ISA_AUTO || params->isa > FJPEG_ISA_AVX512) return -1;
+    if (params->threads < 0) return -1;
+    if (params->restart_in_rows < 0 || params->restart_interval < 0) return -1;
+    if (params->restart_in_rows > 0 && params->restart_interval > 0) return -1;
+    if (params->restart_interval > FJPEG_MAX_RESTART_INTERVAL) return -1;
+
+    if (params->custom_qtable_luma) {
+        for (int i = 0; i < 64; i++) {
+            if (params->custom_qtable_luma[i] == 0) return -1;
+        }
+    }
+    if (params->custom_qtable_chroma) {
+        for (int i = 0; i < 64; i++) {
+            if (params->custom_qtable_chroma[i] == 0) return -1;
+        }
+    }
+
+    if (params->num_markers > 0 && !params->markers) return -1;
+    size_t markers_bytes = 0;
+    for (size_t i = 0; i < params->num_markers; i++) {
+        const fjpeg_marker_t *mk = &params->markers[i];
+        if (!((mk->marker >= 0xE0 && mk->marker <= 0xEF) || mk->marker == 0xFE)) return -1;
+        if (mk->length > 65533u) return -1;
+        if (mk->length > 0 && !mk->data) return -1;
+        size_t seg = 4u + mk->length;
+        if (seg > SIZE_MAX - markers_bytes) return -2;
+        markers_bytes += seg;
+    }
+    if (markers_bytes > SIZE_MAX - 1024u || out_cap < 1024u + markers_bytes) return -2;
+
+    const int mcu_w = (ss == FJPEG_SUBSAMP_420 || ss == FJPEG_SUBSAMP_422) ? 16 : 8;
+    const int mcu_h = (ss == FJPEG_SUBSAMP_420) ? 16 : 8;
+    const int mcus_x = (width + mcu_w - 1) / mcu_w;
+    const int mcus_y = (height + mcu_h - 1) / mcu_h;
+
+    int rst_interval = 0;
+    if (params->restart_interval > 0) {
+        rst_interval = params->restart_interval;
+    } else if (params->restart_in_rows > 0) {
+        uint64_t ri64 = (uint64_t)params->restart_in_rows * (uint64_t)mcus_x;
+        if (ri64 > (uint64_t)FJPEG_MAX_RESTART_INTERVAL) return -1;
+        rst_interval = (int)ri64;
+    }
+    const int rst_rows         = (rst_interval > 0 && (rst_interval % mcus_x) == 0) ? (rst_interval / mcus_x) : 0;
+    const int rst_mcu_interval = (rst_interval > 0 && (rst_interval % mcus_x) != 0) ? rst_interval : 0;
 
     int quality = params->quality;
     if (quality < 1) quality = 1;
     if (quality > 100) quality = 100;
 
-    if (ctx->cached_quality != quality) {
-        fjpeg_init_quant_tables(&ctx->q_luma, &ctx->q_chroma, quality);
+    if (!params->custom_qtable_luma && !params->custom_qtable_chroma) {
+        if (ctx->cached_custom_luma || ctx->cached_custom_chroma || ctx->cached_quality != quality) {
+            fjpeg_init_quant_tables(&ctx->q_luma, &ctx->q_chroma, quality);
+            ctx->cached_quality = quality;
+            ctx->cached_custom_luma = 0;
+            ctx->cached_custom_chroma = 0;
+        }
+    } else {
+        int sf = ijg_quality_scaling(quality);
+        if (params->custom_qtable_luma) {
+            if (!ctx->cached_custom_luma ||
+                memcmp(ctx->cached_q_luma_raw, params->custom_qtable_luma, 64) != 0) {
+                fjpeg_init_quant_raw(&ctx->q_luma, params->custom_qtable_luma);
+                memcpy(ctx->cached_q_luma_raw, params->custom_qtable_luma, 64);
+                ctx->cached_custom_luma = 1;
+            }
+        } else if (ctx->cached_custom_luma || ctx->cached_quality != quality) {
+            init_one_quant(&ctx->q_luma, fjpeg_std_luma_quant, sf);
+            ctx->cached_custom_luma = 0;
+        }
+
+        if (params->custom_qtable_chroma) {
+            if (!ctx->cached_custom_chroma ||
+                memcmp(ctx->cached_q_chroma_raw, params->custom_qtable_chroma, 64) != 0) {
+                fjpeg_init_quant_raw(&ctx->q_chroma, params->custom_qtable_chroma);
+                memcpy(ctx->cached_q_chroma_raw, params->custom_qtable_chroma, 64);
+                ctx->cached_custom_chroma = 1;
+            }
+        } else if (ctx->cached_custom_chroma || ctx->cached_quality != quality) {
+            init_one_quant(&ctx->q_chroma, fjpeg_std_chroma_quant, sf);
+            ctx->cached_custom_chroma = 0;
+        }
         ctx->cached_quality = quality;
     }
 
@@ -1444,17 +1627,15 @@ int fjpeg_encode(
     if (isa == FJPEG_ISA_AUTO) isa = fjpeg_best_isa();
     if (!fjpeg_isa_supported(isa)) isa = FJPEG_ISA_SCALAR;
 
-    const int mcu_w = (ss == FJPEG_SUBSAMP_420 || ss == FJPEG_SUBSAMP_422) ? 16 : 8;
-    const int mcu_h = (ss == FJPEG_SUBSAMP_420) ? 16 : 8;
-    const int mcus_x = (width + mcu_w - 1) / mcu_w;
-    const int mcus_y = (height + mcu_h - 1) / mcu_h;
-    const int rst_rows = params->restart_in_rows > 0 ? params->restart_in_rows : 0;
-    const int rst_interval = (rst_rows > 0) ? (rst_rows * mcus_x) : 0;
-
     uint8_t *p = out_buf;
-    /* SOI + APP0 */
+    /* SOI + optional APP0 JFIF + optional custom APP/COM markers */
     *p++ = 0xFF; *p++ = 0xD8;
-    p = write_app0_jfif(p);
+    if (!params->omit_jfif) {
+        p = write_app0_jfif(p);
+    }
+    for (size_t i = 0; i < params->num_markers; i++) {
+        p = write_custom_marker(p, &params->markers[i]);
+    }
 
     /* DQT */
     p = write_dqt(p, 0, &ctx->q_luma);
@@ -1473,8 +1654,13 @@ int fjpeg_encode(
     st.height = height;
     st.stride = stride;
     st.subsamp = ss;
+    st.pixfmt = pixfmt;
     st.optimize_coding = params->optimize_coding ? 1 : 0;
     st.restart_in_rows = rst_rows;
+    st.restart_mcu_interval = rst_mcu_interval;
+
+    /* Row period where MCU row boundaries align exactly with restart markers (1 when no DRI) */
+    const int mt_r_step = (rst_interval > 0) ? (rst_interval / gcd_int(rst_interval, mcus_x)) : 1;
 
     fjpeg_bitwriter_t bw;
     if (!st.optimize_coding) {
@@ -1496,9 +1682,9 @@ int fjpeg_encode(
         }
         p = write_sos(p, ss);
 
-        /* Multi-threaded byte-identical standard Huffman dispatch (BOTH rst_rows > 0 AND rst_rows == 0!) */
+        /* Multi-threaded byte-identical standard Huffman dispatch (BOTH rst_interval > 0 AND rst_interval == 0!) */
         if (params->threads > 1) {
-            int units = (rst_rows > 0) ? ((mcus_y + rst_rows - 1) / rst_rows) : mcus_y;
+            int units = (rst_interval > 0) ? ((mcus_y + mt_r_step - 1) / mt_r_step) : mcus_y;
             int nthreads = params->threads;
             if (nthreads > FJPEG_MAX_MT_THREADS) nthreads = FJPEG_MAX_MT_THREADS;
             if (nthreads > units) nthreads = units;
@@ -1506,7 +1692,7 @@ int fjpeg_encode(
                 fjpeg_mt_pool_t *pool = mt_pool_ensure(ctx, nthreads);
                 if (pool) {
                     int alloc_ok = 1;
-                    int r_step = (rst_rows > 0) ? rst_rows : 1;
+                    int r_step = mt_r_step;
                     for (int t = 1; t < nthreads; t++) {
                         fjpeg_mt_worker_t *w = &pool->workers[t];
                         int u0 = (t * units) / nthreads;
@@ -1514,7 +1700,9 @@ int fjpeg_encode(
                         int r0 = u0 * r_step;
                         int r1 = u1 * r_step;
                         if (r1 > mcus_y) r1 = mcus_y;
-                        size_t need_cap = fjpeg_max_output_size(width, (r1 - r0) * mcu_h, ss) + 4096u;
+                        int slice_h = (r1 - r0) * mcu_h;
+                        if (slice_h > height) slice_h = height;
+                        size_t need_cap = fjpeg_max_output_size(width, slice_h, ss) + 4096u;
                         if (w->out_cap < need_cap) {
                             uint8_t *nb = (uint8_t *)realloc(w->out_buf, need_cap);
                             if (!nb) { alloc_ok = 0; break; }
@@ -1524,8 +1712,10 @@ int fjpeg_encode(
                         w->st = st;
                         w->st.row_start = r0;
                         w->st.row_end = r1;
-                        w->st.rst_start = (rst_rows > 0) ? (u0 & 7) : 0;
-                        if (rst_rows > 0) {
+                        w->st.rst_start = (rst_interval > 0)
+                            ? (int)((((uint64_t)r0 * (uint64_t)mcus_x) / (uint64_t)rst_interval) & 7u)
+                            : 0;
+                        if (rst_interval > 0) {
                             fjpeg_bw_init(&w->bw, w->raw_buf, w->raw_cap, w->out_buf, w->out_cap - 4, (int)isa);
                         } else {
                             w->bw.bitbuf = 0;
@@ -1549,7 +1739,7 @@ int fjpeg_encode(
                         fjpeg_bw_init(&bw, ctx->raw_buf, ctx->raw_cap, p, (size_t)(out_buf + out_cap - p - 4), (int)isa);
                         st.bw = &bw;
 
-                        if (rst_rows > 0) {
+                        if (rst_interval > 0) {
                             mt_pool_dispatch(pool, nthreads, isa, MT_JOB_SCAN_DIRECT);
                             run_scan_isa(isa, &st);
                             fjpeg_bw_pad_and_flush(&bw);
@@ -1627,9 +1817,9 @@ int fjpeg_encode(
         st.bw = &bw;
         run_scan_isa(isa, &st);
     } else {
-        /* Multi-threaded 2-pass optimal Huffman (works BOTH with and without restart_in_rows!) */
+        /* Multi-threaded 2-pass optimal Huffman (works BOTH with and without DRI!) */
         if (params->threads > 1) {
-            int units = (rst_rows > 0) ? ((mcus_y + rst_rows - 1) / rst_rows) : mcus_y;
+            int units = (rst_interval > 0) ? ((mcus_y + mt_r_step - 1) / mt_r_step) : mcus_y;
             int nthreads = params->threads;
             if (nthreads > FJPEG_MAX_MT_THREADS) nthreads = FJPEG_MAX_MT_THREADS;
             if (nthreads > units) nthreads = units;
@@ -1637,7 +1827,7 @@ int fjpeg_encode(
                 fjpeg_mt_pool_t *pool = mt_pool_ensure(ctx, nthreads);
                 if (pool) {
                     int alloc_ok = 1;
-                    int r_step = (rst_rows > 0) ? rst_rows : 1;
+                    int r_step = mt_r_step;
                     size_t est_per_row = (size_t)mcus_x * 6u * 20u + 4096u;
                     for (int t = 1; t < nthreads; t++) {
                         fjpeg_mt_worker_t *w = &pool->workers[t];
@@ -1653,7 +1843,9 @@ int fjpeg_encode(
                             w->tok_buf = ntb;
                             w->tok_cap = est_tok;
                         }
-                        size_t need_cap = fjpeg_max_output_size(width, (r1 - r0) * mcu_h, ss) + 4096u;
+                        int slice_h = (r1 - r0) * mcu_h;
+                        if (slice_h > height) slice_h = height;
+                        size_t need_cap = fjpeg_max_output_size(width, slice_h, ss) + 4096u;
                         if (w->out_cap < need_cap) {
                             uint8_t *nb = (uint8_t *)realloc(w->out_buf, need_cap);
                             if (!nb) { alloc_ok = 0; break; }
@@ -1663,7 +1855,9 @@ int fjpeg_encode(
                         w->st = st;
                         w->st.row_start = r0;
                         w->st.row_end = r1;
-                        w->st.rst_start = (rst_rows > 0) ? (u0 & 7) : 0;
+                        w->st.rst_start = (rst_interval > 0)
+                            ? (int)((((uint64_t)r0 * (uint64_t)mcus_x) / (uint64_t)rst_interval) & 7u)
+                            : 0;
                         w->st.tok_buf = w->tok_buf;
                         w->st.tok_cap = w->tok_cap;
                     }
@@ -1683,8 +1877,8 @@ int fjpeg_encode(
                         ctx->tok_cap = st.tok_cap;
                         mt_pool_join(pool);
 
-                        /* When rst_rows == 0, fix up the 1..3 boundary DC tokens at each slice start! */
-                        if (rst_rows == 0) {
+                        /* When rst_interval == 0, fix up the 1..3 boundary DC tokens at each slice start! */
+                        if (rst_interval == 0) {
                             int prev_y = st.last_dc_y, prev_cb = st.last_dc_cb, prev_cr = st.last_dc_cr;
                             for (int t = 1; t < nthreads; t++) {
                                 fjpeg_mt_worker_t *w = &pool->workers[t];
@@ -1745,7 +1939,7 @@ int fjpeg_encode(
                         p = write_sos(p, ss);
 
                         fjpeg_bw_init(&bw, ctx->raw_buf, ctx->raw_cap, p, (size_t)(out_buf + out_cap - p - 4), (int)isa);
-                        if (rst_rows > 0) {
+                        if (rst_interval > 0) {
                             /* Pass 2 ALSO in parallel when restart markers are active! */
                             pool->opt_dc_y = &opt_dc_y;
                             pool->opt_ac_y = &opt_ac_y;

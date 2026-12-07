@@ -176,6 +176,10 @@ struct fjpeg_ctx {
     fjpeg_huff_t  h_ac_luma;
     fjpeg_huff_t  h_ac_chroma;
     int           cached_quality;
+    int           cached_custom_luma;
+    int           cached_custom_chroma;
+    uint8_t       cached_q_luma_raw[64];
+    uint8_t       cached_q_chroma_raw[64];
     int           std_huff_init;
 
     /* Profiling counters */
@@ -186,6 +190,7 @@ struct fjpeg_ctx {
 };
 
 /* Core helpers */
+void fjpeg_init_quant_raw(fjpeg_quant_t *qt, const uint8_t raw[64]);
 void fjpeg_init_quant_tables(fjpeg_quant_t *ql, fjpeg_quant_t *qc, int quality);
 void fjpeg_build_huff_table(fjpeg_huff_t *ht, const uint8_t bits[17], const uint8_t *huffval);
 void fjpeg_gen_optimal_huff(fjpeg_huff_t *ht, const uint64_t freq[257]);
@@ -323,8 +328,10 @@ typedef struct {
     int height;
     int stride;
     fjpeg_subsamp_t subsamp;
+    fjpeg_pixfmt_t pixfmt;
     int optimize_coding;
-    int restart_in_rows;
+    int restart_in_rows;      /* MCU-row-aligned restart period (>0) or 0 */
+    int restart_mcu_interval; /* Non-row-aligned arbitrary MCU restart period (>0) or 0 */
     int row_start;   /* Inclusive starting MCU row (0 for full frame) */
     int row_end;     /* Exclusive ending MCU row (0 = full mcus_y) */
     int rst_start;   /* Starting RST marker index (0..7) for this slice */
@@ -383,6 +390,26 @@ FJPEG_INLINE uint64_t fjpeg_no_zrl64(uint64_t ac_mask) {
 /* Compute JPEG category (nbits = 1..11) for nonzero abs value `av` */
 FJPEG_INLINE int fjpeg_nbits_nonzero(uint32_t av) {
     return 32 - __builtin_clz(av);
+}
+
+/* Load one RGB pixel from packed RGB24, BGR24, RGBA/RGBX, or BGRA/BGRX row */
+FJPEG_INLINE void fjpeg_load_rgb_px(
+    const uint8_t *row, int x, fjpeg_pixfmt_t fmt,
+    uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (fmt == FJPEG_PIXFMT_RGB24) {
+        const uint8_t *p = row + (size_t)x * 3u;
+        *r = p[0]; *g = p[1]; *b = p[2];
+    } else if (fmt == FJPEG_PIXFMT_BGR24) {
+        const uint8_t *p = row + (size_t)x * 3u;
+        *r = p[2]; *g = p[1]; *b = p[0];
+    } else if (fmt == FJPEG_PIXFMT_RGBA) {
+        const uint8_t *p = row + (size_t)x * 4u;
+        *r = p[0]; *g = p[1]; *b = p[2];
+    } else { /* FJPEG_PIXFMT_BGRA */
+        const uint8_t *p = row + (size_t)x * 4u;
+        *r = p[2]; *g = p[1]; *b = p[0];
+    }
 }
 
 #endif /* FJPEG_INTERNAL_H */

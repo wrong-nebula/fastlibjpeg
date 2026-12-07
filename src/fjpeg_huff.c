@@ -120,7 +120,7 @@ void fjpeg_bw_init(fjpeg_bitwriter_t *bw, uint8_t *raw_buf, size_t raw_cap,
 void fjpeg_bw_flush_raw(fjpeg_bitwriter_t *bw) {
     size_t len = (size_t)(bw->raw_ptr - bw->raw_base);
     if (len == 0) return;
-    if (FJPEG_UNLIKELY(!bw->out_ptr || bw->out_ptr + 2 * len + 64 > bw->out_end)) {
+    if (FJPEG_UNLIKELY(bw->overflow || !bw->out_ptr || bw->out_ptr + 2 * len + 64 > bw->out_end)) {
         bw->overflow = 1;
         bw->raw_ptr = bw->raw_base;
         return;
@@ -339,7 +339,7 @@ void fjpeg_bw_pad_and_flush(fjpeg_bitwriter_t *bw) {
 
 void fjpeg_bw_emit_restart(fjpeg_bitwriter_t *bw, int rst_num) {
     fjpeg_bw_pad_and_flush(bw);
-    if (FJPEG_UNLIKELY(bw->out_ptr + 2 > bw->out_end)) {
+    if (FJPEG_UNLIKELY(bw->overflow || !bw->out_ptr || bw->out_ptr + 2 > bw->out_end)) {
         bw->overflow = 1;
         return;
     }

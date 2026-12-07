@@ -1,6 +1,8 @@
 # fastlibjpeg
 
-**fastlibjpeg** (`fjpeg`) is a zero-dependency C11 + SIMD + hand-tuned assembly baseline JPEG encoder that delivers **1.87x–2.61x single-thread** and up to **10.47x multi-thread** speedups over `libjpeg-turbo 3.1.3` (`JDCT_ISLOW`, RGB24 & Grayscale) while producing **100% byte-for-byte identical `.jpg` bitstreams** (`memcmp == 0`, 0-diff quantized DCT coefficients, 0-LSB decoded RGB diff) — including **zero-DRI (`restart_in_rows = 0`) multi-threading** for both standard and 2-pass optimal Huffman encoding.
+**fastlibjpeg** (`fjpeg`) is a zero-dependency C11 + SIMD + hand-tuned assembly baseline JPEG encoder that delivers **1.87x–2.61x single-thread** and up to **10.47x multi-thread** speedups over `libjpeg-turbo 3.1.3` (`JDCT_ISLOW`) while producing **100% byte-for-byte identical `.jpg` bitstreams** (`memcmp == 0`, 0-diff quantized DCT coefficients, 0-LSB decoded RGB diff) — including **zero-DRI (`restart_in_rows = 0`) multi-threading** for both standard and 2-pass optimal Huffman encoding.
+
+It supports packed 8-bit `RGB24`, `BGR24`, `RGBA`/`RGBX`, `BGRA`/`BGRX`, and `GRAY8` inputs (with native SIMD loaders across every backend), `4:2:0` / `4:2:2` / `4:4:4` / `GRAY` subsampling, custom 8-bit quantization tables, custom `APP0..APP15` / `COM` marker injection (Exif, ICC, XMP, IPTC, comments), and both MCU-row-aligned and arbitrary MCU restart intervals (`1..65,535`).
 
 The library core (`include/fjpeg.h` + `src/`) has **zero external library dependencies** (only the test oracle and benchmark harness link against `libjpeg-turbo` for byte-exact verification and timing). It ships with runtime-dispatched backends:
 
@@ -13,7 +15,7 @@ The library core (`include/fjpeg.h` + `src/`) has **zero external library depend
 
 ## Verified Benchmarks vs `libjpeg-turbo 3.1.3`
 
-All measurements use paired alternating timing (`turbo`, `fjpeg`, `fjpeg`, `turbo`), `--iters 25 --warmup 7`, pre-allocated output buffers for both encoders (zero per-frame `malloc`), core pinning (`CPU0` on Linux, P-core QoS on macOS), `JDCT_ISLOW`, RGB24 / 8-bit Grayscale input, and **100% byte-identical (`memcmp == 0`)** verification on every benchmark case plus **1,728/1,728** exhaustive exactness tests per ISA.
+All measurements use paired alternating timing (`turbo`, `fjpeg`, `fjpeg`, `turbo`), `--iters 25 --warmup 7`, pre-allocated output buffers for both encoders (zero per-frame `malloc`), core pinning (`CPU0` on Linux, P-core QoS on macOS), `JDCT_ISLOW`, RGB24 / 8-bit Grayscale input, and **100% byte-identical (`memcmp == 0`)** verification on every benchmark case plus **2,739/2,739** exhaustive exactness tests per ISA.
 
 ### Intel Xeon Skylake-SP (Linux x86_64, CPU0, Clang 18, AVX2 & AVX-512 1T)
 
@@ -28,7 +30,7 @@ All measurements use paired alternating timing (`turbo`, `fjpeg`, `fjpeg`, `turb
 | `texture_1080p_q85_444.jpg` | 155.7–165.9 | 329.4 | **1.99x** | **408.5** | **2.62x** | BYTE-IDENTICAL |
 | `texture_1080p_q85_gray.jpg` | 396.6–448.8 | 943.3 | **2.10x** | **1,039.5** | **2.62x** | BYTE-IDENTICAL |
 | `texture_4k_q85_420.jpg` | 262.0–285.5 | 509.5 | **1.78x** | **664.1** | **2.53x** | BYTE-IDENTICAL |
-| **Geomean (1T)** | | **499.0 mean** | **1.95x** | **610.4 mean** | **2.61x** | **1,728/1,728** |
+| **Geomean (1T)** | | **499.0 mean** | **1.95x** | **610.4 mean** | **2.61x** | **2,739/2,739** |
 
 *(With `make pgo`, Xeon AVX-512 reaches **4.23x** on `_opt` and up to **1,098 MP/s** on grayscale.)*
 
@@ -47,7 +49,7 @@ Every multi-threaded run below uses **zero restart markers (`rst = 0`, except `_
 | `texture_1080p_q85_444.jpg` | 208.7 | **493.7** | **2.37x** | **1,410.8** | **6.82x** | BYTE-IDENTICAL |
 | `texture_1080p_q85_gray.jpg` | 548.0 | **1,256.9** | **2.29x** | **3,418.1** | **6.40x** | BYTE-IDENTICAL |
 | `texture_4k_q85_420.jpg` | 375.0 | **780.4** | **2.08x** | **2,964.2** | **7.89x** | BYTE-IDENTICAL |
-| **Geomean** | | **729.6 mean** | **2.22x** | **2,127.6 mean** | **6.50x** | **1,728/1,728** |
+| **Geomean** | | **729.6 mean** | **2.22x** | **2,127.6 mean** | **6.50x** | **2,739/2,739** |
 
 ### Apple Silicon M1 (macOS ARM64, Clang PGO+LTO, NEON + ARM64 ASM Huffman)
 
@@ -62,7 +64,7 @@ Every multi-threaded run below uses **zero restart markers (`rst = 0`, except `_
 | `texture_1080p_q85_444.jpg` | 281.0 | **501.4** | **1.78x** | 1,113.7 | **4.11x** | BYTE-IDENTICAL |
 | `texture_1080p_q85_gray.jpg` | 564.7 | **1,325.2** | **2.35x** | **2,955.8** | **5.31x** | BYTE-IDENTICAL |
 | `texture_4k_q85_420.jpg` | 465.7 | **787.9** | **1.69x** | **1,985.5** | **4.53x** | BYTE-IDENTICAL |
-| **Geomean (1T)** | | **758.2 mean** | **1.87x** | | | **1,728/1,728** |
+| **Geomean (1T)** | | **758.2 mean** | **1.87x** | | | **2,739/2,739** |
 
 *(In isolated kernel A/B on real `texture_1080p` quantized blocks on M1, the pure-leaf ARM64 assembly Huffman encoder beats Clang C by `+6.8%` at Q50, `+3.5%` at Q85, and `+2.0%` at Q95, while the compact pre-shifted Pass-2 ARM64 assembly emitter runs **1.85x faster** than the C Pass-2 emitter.)*
 
@@ -75,11 +77,17 @@ Every multi-threaded run below uses **zero restart markers (`rst = 0`, except `_
 ### 1. Exactness-First Invariant (Zero-Tolerance Oracle)
 Every optimization — whether a fixed-point algebraic rewrite, a register-level assembly refactor, or a lock-free multi-threaded bitstream stitcher — had to pass `tests/test_exactness` with **zero tolerance**:
 - **Bit-exact color conversion proof**: The 1-multiply RGB→YCbCr algebraic identity was exhaustively verified against `libjpeg-turbo`'s integer `JDCT_ISLOW` color tables across all `256^3 = 16,777,216` possible RGB24 triplets.
-- **1,728-case full-pipeline oracle per ISA** (`scalar`, `neon`, `avx2`, `avx512`):
-  - `1,248` single-thread cases covering odd and boundary dimensions (`1x1`, `7x7`, `8x8`, `9x9`, `15x17`, `16x16`, `17x15`, `31x33`, `64x64`, `127x113`, `256x192`, `513x385`), qualities `1..100` (including extreme quantization edge cases `Q=1` and `Q=100`), all four subsampling modes (`4:2:0`, `4:2:2`, `4:4:4`, `GRAY`), standard & 2-pass optimal Huffman, and `restart_in_rows = 0, 1, 2`.
-  - `192` multi-threaded standard cases (`threads = 2, 3, 4, 8`, both `rst = 0` and `rst > 0`).
-  - `288` multi-threaded 2-pass optimal Huffman cases (`threads = 2, 3, 4, 8`, both `rst = 0` and `rst > 0`).
-  - Every single test verifies both **0-diff decoded quantized DCT coefficients** (`jpeg_read_coefficients`) and **100% byte-for-byte identical output** (`memcmp == 0`).
+- **Exhaustive quantization reciprocal proof**: Every possible 8-bit baseline quantizer divisor `q = 1..255` (plus all 100 IJG quality levels) is verified across all `[-12000..12000]` FDCT outputs for scalar u16, AVX2 scale, and NEON Q15 reciprocals.
+- **2,739-case full-pipeline oracle per ISA** (`scalar`, `neon`, `avx2`, `avx512`, strictly failing on any `memcmp != 0` or unsupported `--isa`):
+  - `1,248` single-thread cases covering odd and boundary dimensions (`1x1`..`193x129`), `Q=1..100` samples, all 4 subsampling modes, standard & 2-pass optimal Huffman, and `restart_in_rows = 0, 1`.
+  - `300` full quality sweep cases testing **every quality value `Q = 1..100`** across 4:2:0, 4:4:4, and GRAY (standard & optimal).
+  - `63` extended pixel format cases (`BGR24`, `RGBA`, `BGRA` with tight & padded custom strides, ST & Zero-DRI MT).
+  - `24` custom 8-bit quantization table cases (all-1, all-255, mixed custom/standard, and quant cache switchback).
+  - `8` custom `APP1`/`APP2`/`APP13`/`COM` marker injection + `omit_jfif` cases (ST & MT).
+  - `616` arbitrary MCU `restart_interval` cases (`1..65,535`, non-row-aligned & row-aligned, ST & MT, standard & optimal).
+  - `192` multi-threaded standard cases + `288` multi-threaded 2-pass optimal cases (`threads = 2, 3, 4, 8`, `rst = 0` & `rst > 0`, up to `513x385`).
+  - Plus dedicated spec-validation & canary-overflow tests rejecting dimensions `> 65,535`, DRI overflows (`restart_in_rows * mcus_x > 65,535` and `INT_MAX`), invalid strides/enums/markers, and zero quantizers.
+  - Every single encoding test strictly enforces **100% byte-for-byte identical output** (`memcmp == 0`) against `libjpeg-turbo`.
 
 ### 2. Controlled Paired Benchmarking
 To avoid frequency-scaling drift and cache-state bias:
@@ -193,7 +201,7 @@ For 4:2:0 and 4:2:2 chroma downsampling, computing `bias - (-sum)` folds the neg
 | `src/fjpeg_avx512.c` | x86_64 AVX-512 backend (fused Color→FDCT, runtime VBMI `vpermt2b`, 64 B/iter `0xFF` stuffer & stitcher) |
 | `src/fjpeg_avx2.c` | x86_64 AVX2 backend (2-block parallel FDCT/quant, 10-`vpshufb` zigzag, 64 B/iter `0xFF` stuffer & stitcher) |
 | `src/fjpeg_neon.c` | ARM64 NEON backend (`vqtbl3q_u8` RGB deinterleave, 2-block paired Stage 2, 32 B/iter `0xFF` stuffer & stitcher) |
-| `tests/test_exactness.c` | 1,728-case exhaustive exactness oracle vs `libjpeg-turbo` (0-diff DCT + `memcmp == 0`) |
+| `tests/test_exactness.c` | 2,739-case exhaustive exactness + validation oracle vs `libjpeg-turbo` (0-diff DCT + strict `memcmp == 0`) |
 | `bench/bench_jpeg.c` | Paired ABBA benchmark suite across 9 1080p/4K profiles vs `libjpeg-turbo` |
 | `Makefile` | Portable macOS/Linux build with `all`, `pgo` (GCC & Clang PGO+LTO), `test`, and `bench` targets |
 
@@ -217,12 +225,16 @@ Compile the core C and architecture-specific files in `src/` with `-Iinclude -Is
 int encode_frame(const uint8_t *rgb24, int width, int height) {
     fjpeg_params_t params;
     fjpeg_default_params(&params);
-    params.quality         = 85;
-    params.subsamp         = FJPEG_SUBSAMP_420; /* 420, 422, 444, or GRAY */
-    params.optimize_coding = 0;                 /* 1 for 2-pass optimal Huffman */
-    params.restart_in_rows = 0;                 /* 0 = zero-DRI, >0 = DRI interval */
-    params.threads         = 4;                 /* 1 = ST, >1 = byte-identical MT */
-    params.isa             = FJPEG_ISA_AUTO;    /* runtime SIMD dispatch */
+    params.quality          = 85;
+    params.subsamp          = FJPEG_SUBSAMP_420;  /* 420, 422, 444, or GRAY */
+    params.pixfmt           = FJPEG_PIXFMT_RGB24; /* AUTO, RGB24, BGR24, RGBA, BGRA, or GRAY8 */
+    params.optimize_coding  = 0;                  /* 1 for 2-pass optimal Huffman */
+    params.restart_in_rows  = 0;                  /* 0 = zero-DRI, >0 = DRI every N MCU rows */
+    params.restart_interval = 0;                  /* or 1..65535 = DRI every N MCUs */
+    params.threads          = 4;                  /* 1 = ST, >1 = byte-identical MT */
+    params.isa              = FJPEG_ISA_AUTO;     /* runtime SIMD dispatch */
+    /* Optional: params.custom_qtable_luma / custom_qtable_chroma (64-byte natural order, 1..255) */
+    /* Optional: params.markers / num_markers / omit_jfif (inject Exif APP1, ICC APP2, COM, etc.) */
 
     /* Reusable context: create once, reuse across frames with zero per-frame malloc */
     fjpeg_ctx_t *ctx = fjpeg_ctx_create();
@@ -255,7 +267,7 @@ make all
 # Profile-Guided Optimization + LTO (auto-detects GCC or Clang)
 make pgo
 
-# Exhaustive 1,728-case exactness suite (1,248 ST + 192 MT std + 288 MT opt)
+# Exhaustive 2,739-case exactness & spec-validation suite per ISA
 ./build/test_exactness --isa auto
 
 # Single-thread and Zero-DRI multi-thread benchmarks vs libjpeg-turbo
@@ -275,8 +287,24 @@ make TURBO_PREFIX=/path/to/libjpeg-turbo all
 
 ## Scope & Limitations
 
-- **Supported**: Baseline sequential DCT JPEG (`SOF0`, JFIF), 8-bit `RGB24` and 8-bit `Grayscale` input, `4:2:0`, `4:2:2`, `4:4:4`, and `GRAY` subsampling, quality `1..100`, Annex K standard and 2-pass optimal Huffman coding, optional restart intervals (`restart_in_rows >= 0`), and single- or multi-threaded encoding.
-- **Not included**: Progressive JPEG (`SOF2`), arithmetic coding, lossless JPEG, 12-bit sample precision, or CMYK/RGBA input conversion.
+`fastlibjpeg` is a specialized high-throughput baseline JPEG encoder, not a full general-purpose JPEG codec:
+
+- **Supported**:
+  - **Encoding only** — baseline sequential DCT JPEG (`SOF0`, 8-bit sample precision, single interleaved scan)
+  - **Dimensions**: `1..65,535` pixels per axis (strictly validated against the 16-bit `SOF0` limit)
+  - **Input pixel formats**: packed 8-bit `RGB24`, `BGR24`, `RGBA`/`RGBX`, `BGRA`/`BGRX` (4th channel ignored), and `GRAY8`, with arbitrary non-negative padded row strides
+  - **Subsampling**: `4:2:0`, `4:2:2`, `4:4:4`, and `GRAY`
+  - **Quantization**: IJG quality scaling (`1..100`) and optional custom 8-bit quantization tables (`1..255`, natural row-major order, independently configurable for Luma and Chroma)
+  - **Entropy coding**: Annex K standard Huffman and 2-pass canonical optimal Huffman
+  - **Restart markers (`DRI` / `RST0`–`RST7`)**: both MCU-row-aligned (`restart_in_rows`) and arbitrary MCU intervals (`restart_interval = 1..65,535`), strictly range-checked against the 16-bit `DRI` limit, with `gcd`-aligned parallelization in multi-threaded mode
+  - **Framing & metadata**: default JFIF 1.01 `APP0` header (optional via `omit_jfif`) plus arbitrary raw `APP0..APP15` and `COM` marker segment injection (Exif, ICC profiles, XMP, IPTC, comments)
+  - **Threading**: single-threaded and byte-identical multi-threaded encoding across both `DRI = 0` (zero-DRI) and `DRI > 0`
+- **Not included**:
+  - Decoding (encode-only API)
+  - Progressive (`SOF2`), extended 12-bit (`SOF1`), lossless (`SOF3`), hierarchical, or arithmetic coding (`SOF9`–`SOF15`)
+  - CMYK/YCCK, planar or raw YCbCr input, non-interleaved/multi-scan color encoding, custom user-supplied Huffman tables, abbreviated datastreams, or streaming/scanline-by-scanline encoding
+  - Separate JPEG-family standards (JPEG-LS, JPEG 2000, JPEG XR, JPEG XL, etc.)
+  - Formal ISO/IEC 10918-2 compliance certification (verification is against `libjpeg-turbo` as a byte-exact reference oracle)
 
 ---
 

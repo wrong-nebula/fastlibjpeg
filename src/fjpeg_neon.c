@@ -605,7 +605,7 @@ FJPEG_INLINE void neon_rgb16_to_yncc_4mul(
 }
 
 static FJPEG_NOINLINE void neon_color_batch_420(
-    const uint8_t *row_ptrs[16], int mx_start, int count,
+    const uint8_t *row_ptrs[16], int mx_start, int count, int is_bgr,
     int16_t (*FJPEG_RESTRICT y_blks)[64],
     int16_t (*FJPEG_RESTRICT c_blks)[64])
 {
@@ -613,9 +613,9 @@ static FJPEG_NOINLINE void neon_color_batch_420(
     uint8x16_t u128q = vdupq_n_u8(128);
     static const int16_t bias12_arr[8] = { 1, 2, 1, 2, 1, 2, 1, 2 };
     int16x8_t vbias12 = vld1q_s16(bias12_arr);
-    uint8x16_t ir = vld1q_u8(rgb_deint_r);
+    uint8x16_t ir = vld1q_u8(is_bgr ? rgb_deint_b : rgb_deint_r);
     uint8x16_t ig = vld1q_u8(rgb_deint_g);
-    uint8x16_t ib = vld1q_u8(rgb_deint_b);
+    uint8x16_t ib = vld1q_u8(is_bgr ? rgb_deint_r : rgb_deint_b);
     __asm__ volatile("" : "+w"(vc), "+w"(u128q), "+w"(vbias12), "+w"(ir), "+w"(ig), "+w"(ib));
 
     for (int m = 0; m < count; m++) {
@@ -669,7 +669,7 @@ static FJPEG_NOINLINE void neon_color_batch_420(
 }
 
 static FJPEG_NOINLINE void neon_color_batch_422(
-    const uint8_t *row_ptrs[8], int mx_start, int count,
+    const uint8_t *row_ptrs[8], int mx_start, int count, int is_bgr,
     int16_t (*FJPEG_RESTRICT y_blks)[64],
     int16_t (*FJPEG_RESTRICT c_blks)[64])
 {
@@ -677,9 +677,9 @@ static FJPEG_NOINLINE void neon_color_batch_422(
     uint8x16_t u128q = vdupq_n_u8(128);
     static const int16_t bias01_arr[8] = { 0, 1, 0, 1, 0, 1, 0, 1 };
     int16x8_t vbias01 = vld1q_s16(bias01_arr);
-    uint8x16_t ir = vld1q_u8(rgb_deint_r);
+    uint8x16_t ir = vld1q_u8(is_bgr ? rgb_deint_b : rgb_deint_r);
     uint8x16_t ig = vld1q_u8(rgb_deint_g);
-    uint8x16_t ib = vld1q_u8(rgb_deint_b);
+    uint8x16_t ib = vld1q_u8(is_bgr ? rgb_deint_r : rgb_deint_b);
     __asm__ volatile("" : "+w"(vc), "+w"(u128q), "+w"(vbias01), "+w"(ir), "+w"(ig), "+w"(ib));
 
     for (int m = 0; m < count; m++) {
@@ -702,15 +702,15 @@ static FJPEG_NOINLINE void neon_color_batch_422(
 }
 
 static FJPEG_NOINLINE void neon_color_batch_444(
-    const uint8_t *row_ptrs[8], int mx_start, int count,
+    const uint8_t *row_ptrs[8], int mx_start, int count, int is_bgr,
     int16_t (*FJPEG_RESTRICT y_blks)[64],
     int16_t (*FJPEG_RESTRICT c_blks)[64])
 {
     int16x8_t vc = vld1q_s16(rgb_4mul_q);
     uint8x16_t u128q = vdupq_n_u8(128);
-    uint8x16_t ir = vld1q_u8(rgb_deint_r);
+    uint8x16_t ir = vld1q_u8(is_bgr ? rgb_deint_b : rgb_deint_r);
     uint8x16_t ig = vld1q_u8(rgb_deint_g);
-    uint8x16_t ib = vld1q_u8(rgb_deint_b);
+    uint8x16_t ib = vld1q_u8(is_bgr ? rgb_deint_r : rgb_deint_b);
     __asm__ volatile("" : "+w"(vc), "+w"(u128q), "+w"(ir), "+w"(ig), "+w"(ib));
 
     int m = 0;
@@ -735,9 +735,151 @@ static FJPEG_NOINLINE void neon_color_batch_444(
         int16_t *cb0 = c_blks[2 * m + 0], *cr0 = c_blks[2 * m + 1];
         for (int r = 0; r < 8; r++) {
             uint8x8x3_t p = vld3_u8(row_ptrs[r] + xoff);
-            int16x8_t rg = vreinterpretq_s16_u16(vsubl_u8(p.val[0], p.val[1]));
-            int16x8_t bg = vreinterpretq_s16_u16(vsubl_u8(p.val[2], p.val[1]));
-            int16x8_t gm = vreinterpretq_s16_u16(vsubl_u8(p.val[1], vget_low_u8(u128q)));
+            uint8x8_t rv = is_bgr ? p.val[2] : p.val[0];
+            uint8x8_t gv = p.val[1];
+            uint8x8_t bv = is_bgr ? p.val[0] : p.val[2];
+            int16x8_t rg = vreinterpretq_s16_u16(vsubl_u8(rv, gv));
+            int16x8_t bg = vreinterpretq_s16_u16(vsubl_u8(bv, gv));
+            int16x8_t gm = vreinterpretq_s16_u16(vsubl_u8(gv, vget_low_u8(u128q)));
+            int16x4_t rgl = vget_low_s16(rg), bgl = vget_low_s16(bg);
+            int32x4_t ylo = vmlal_laneq_s16(vmull_laneq_s16(rgl, vc, 0), bgl, vc, 1);
+            int32x4_t yhi = vmlal_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 0), bg, vc, 1);
+            vst1q_s16(y0 + r * 8, vaddq_s16(vrshrn_high_n_s32(vrshrn_n_s32(ylo, 16), yhi, 16), gm));
+            vst1q_s16(cb0 + r * 8, vnegq_s16(vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(rg, vc, 2), bg), 1)));
+            vst1q_s16(cr0 + r * 8, vnegq_s16(vrshrq_n_s16(vsubq_s16(vqdmulhq_laneq_s16(bg, vc, 3), rg), 1)));
+        }
+    }
+}
+
+/* Native 4-byte-per-pixel RGBA/BGRA NEON color loaders (single vld4q_u8 per 16 pixels!) */
+static FJPEG_NOINLINE void neon_color_batch_420_rgba(
+    const uint8_t *row_ptrs[16], int mx_start, int count, int is_bgr,
+    int16_t (*FJPEG_RESTRICT y_blks)[64],
+    int16_t (*FJPEG_RESTRICT c_blks)[64])
+{
+    int16x8_t vc = vld1q_s16(rgb_4mul_q);
+    uint8x16_t u128q = vdupq_n_u8(128);
+    static const int16_t bias12_arr[8] = { 1, 2, 1, 2, 1, 2, 1, 2 };
+    int16x8_t vbias12 = vld1q_s16(bias12_arr);
+    __asm__ volatile("" : "+w"(vc), "+w"(u128q), "+w"(vbias12));
+
+    for (int m = 0; m < count; m++) {
+        const size_t xoff = (size_t)(mx_start + m) * 64u;
+        int16_t *y0 = y_blks[4 * m + 0];
+        int16_t *y1 = y_blks[4 * m + 1];
+        int16_t *y2 = y_blks[4 * m + 2];
+        int16_t *y3 = y_blks[4 * m + 3];
+        int16_t *cb = c_blks[2 * m + 0];
+        int16_t *cr = c_blks[2 * m + 1];
+
+        for (int r = 0; r < 4; r++) {
+            uint8x16x4_t q0 = vld4q_u8(row_ptrs[2 * r] + xoff);
+            int16x8_t ya, yb, ncb0l, ncb0h, ncr0l, ncr0h;
+            neon_rgb16_to_yncc_4mul(is_bgr ? q0.val[2] : q0.val[0], q0.val[1], is_bgr ? q0.val[0] : q0.val[2],
+                                    vc, u128q, &ya, &yb, &ncb0l, &ncb0h, &ncr0l, &ncr0h);
+            vst1q_s16(y0 + (2 * r) * 8, ya);
+            vst1q_s16(y1 + (2 * r) * 8, yb);
+            int16x8_t ncb0 = vpaddq_s16(ncb0l, ncb0h);
+            int16x8_t ncr0 = vpaddq_s16(ncr0l, ncr0h);
+
+            uint8x16x4_t q1 = vld4q_u8(row_ptrs[2 * r + 1] + xoff);
+            int16x8_t yc, yd, ncb1l, ncb1h, ncr1l, ncr1h;
+            neon_rgb16_to_yncc_4mul(is_bgr ? q1.val[2] : q1.val[0], q1.val[1], is_bgr ? q1.val[0] : q1.val[2],
+                                    vc, u128q, &yc, &yd, &ncb1l, &ncb1h, &ncr1l, &ncr1h);
+            vst1q_s16(y0 + (2 * r + 1) * 8, yc);
+            vst1q_s16(y1 + (2 * r + 1) * 8, yd);
+            vst1q_s16(cb + r * 8, vshrq_n_s16(vsubq_s16(vbias12, vaddq_s16(ncb0, vpaddq_s16(ncb1l, ncb1h))), 2));
+            vst1q_s16(cr + r * 8, vshrq_n_s16(vsubq_s16(vbias12, vaddq_s16(ncr0, vpaddq_s16(ncr1l, ncr1h))), 2));
+        }
+        for (int r = 0; r < 4; r++) {
+            uint8x16x4_t q0 = vld4q_u8(row_ptrs[8 + 2 * r] + xoff);
+            int16x8_t ya, yb, ncb0l, ncb0h, ncr0l, ncr0h;
+            neon_rgb16_to_yncc_4mul(is_bgr ? q0.val[2] : q0.val[0], q0.val[1], is_bgr ? q0.val[0] : q0.val[2],
+                                    vc, u128q, &ya, &yb, &ncb0l, &ncb0h, &ncr0l, &ncr0h);
+            vst1q_s16(y2 + (2 * r) * 8, ya);
+            vst1q_s16(y3 + (2 * r) * 8, yb);
+            int16x8_t ncb0 = vpaddq_s16(ncb0l, ncb0h);
+            int16x8_t ncr0 = vpaddq_s16(ncr0l, ncr0h);
+
+            uint8x16x4_t q1 = vld4q_u8(row_ptrs[8 + 2 * r + 1] + xoff);
+            int16x8_t yc, yd, ncb1l, ncb1h, ncr1l, ncr1h;
+            neon_rgb16_to_yncc_4mul(is_bgr ? q1.val[2] : q1.val[0], q1.val[1], is_bgr ? q1.val[0] : q1.val[2],
+                                    vc, u128q, &yc, &yd, &ncb1l, &ncb1h, &ncr1l, &ncr1h);
+            vst1q_s16(y2 + (2 * r + 1) * 8, yc);
+            vst1q_s16(y3 + (2 * r + 1) * 8, yd);
+            vst1q_s16(cb + (4 + r) * 8, vshrq_n_s16(vsubq_s16(vbias12, vaddq_s16(ncb0, vpaddq_s16(ncb1l, ncb1h))), 2));
+            vst1q_s16(cr + (4 + r) * 8, vshrq_n_s16(vsubq_s16(vbias12, vaddq_s16(ncr0, vpaddq_s16(ncr1l, ncr1h))), 2));
+        }
+    }
+}
+
+static FJPEG_NOINLINE void neon_color_batch_422_rgba(
+    const uint8_t *row_ptrs[8], int mx_start, int count, int is_bgr,
+    int16_t (*FJPEG_RESTRICT y_blks)[64],
+    int16_t (*FJPEG_RESTRICT c_blks)[64])
+{
+    int16x8_t vc = vld1q_s16(rgb_4mul_q);
+    uint8x16_t u128q = vdupq_n_u8(128);
+    static const int16_t bias01_arr[8] = { 0, 1, 0, 1, 0, 1, 0, 1 };
+    int16x8_t vbias01 = vld1q_s16(bias01_arr);
+    __asm__ volatile("" : "+w"(vc), "+w"(u128q), "+w"(vbias01));
+
+    for (int m = 0; m < count; m++) {
+        const size_t xoff = (size_t)(mx_start + m) * 64u;
+        int16_t *y0 = y_blks[2 * m + 0];
+        int16_t *y1 = y_blks[2 * m + 1];
+        int16_t *cb = c_blks[2 * m + 0];
+        int16_t *cr = c_blks[2 * m + 1];
+        for (int r = 0; r < 8; r++) {
+            uint8x16x4_t q0 = vld4q_u8(row_ptrs[r] + xoff);
+            int16x8_t ya, yb, ncbl, ncbh, ncrl, ncrh;
+            neon_rgb16_to_yncc_4mul(is_bgr ? q0.val[2] : q0.val[0], q0.val[1], is_bgr ? q0.val[0] : q0.val[2],
+                                    vc, u128q, &ya, &yb, &ncbl, &ncbh, &ncrl, &ncrh);
+            vst1q_s16(y0 + r * 8, ya);
+            vst1q_s16(y1 + r * 8, yb);
+            vst1q_s16(cb + r * 8, vshrq_n_s16(vsubq_s16(vbias01, vpaddq_s16(ncbl, ncbh)), 1));
+            vst1q_s16(cr + r * 8, vshrq_n_s16(vsubq_s16(vbias01, vpaddq_s16(ncrl, ncrh)), 1));
+        }
+    }
+}
+
+static FJPEG_NOINLINE void neon_color_batch_444_rgba(
+    const uint8_t *row_ptrs[8], int mx_start, int count, int is_bgr,
+    int16_t (*FJPEG_RESTRICT y_blks)[64],
+    int16_t (*FJPEG_RESTRICT c_blks)[64])
+{
+    int16x8_t vc = vld1q_s16(rgb_4mul_q);
+    uint8x16_t u128q = vdupq_n_u8(128);
+    __asm__ volatile("" : "+w"(vc), "+w"(u128q));
+
+    int m = 0;
+    for (; m + 1 < count; m += 2) {
+        const size_t xoff = (size_t)(mx_start + m) * 32u;
+        int16_t *y0  = y_blks[m + 0], *y1  = y_blks[m + 1];
+        int16_t *cb0 = c_blks[2 * m + 0], *cr0 = c_blks[2 * m + 1];
+        int16_t *cb1 = c_blks[2 * m + 2], *cr1 = c_blks[2 * m + 3];
+        for (int r = 0; r < 8; r++) {
+            uint8x16x4_t q0 = vld4q_u8(row_ptrs[r] + xoff);
+            int16x8_t ya, yb, ncba, ncbb, ncra, ncrb;
+            neon_rgb16_to_yncc_4mul(is_bgr ? q0.val[2] : q0.val[0], q0.val[1], is_bgr ? q0.val[0] : q0.val[2],
+                                    vc, u128q, &ya, &yb, &ncba, &ncbb, &ncra, &ncrb);
+            vst1q_s16(y0  + r * 8, ya);             vst1q_s16(y1  + r * 8, yb);
+            vst1q_s16(cb0 + r * 8, vnegq_s16(ncba)); vst1q_s16(cr0 + r * 8, vnegq_s16(ncra));
+            vst1q_s16(cb1 + r * 8, vnegq_s16(ncbb)); vst1q_s16(cr1 + r * 8, vnegq_s16(ncrb));
+        }
+    }
+    for (; m < count; m++) {
+        const size_t xoff = (size_t)(mx_start + m) * 32u;
+        int16_t *y0  = y_blks[m];
+        int16_t *cb0 = c_blks[2 * m + 0], *cr0 = c_blks[2 * m + 1];
+        for (int r = 0; r < 8; r++) {
+            uint8x8x4_t p = vld4_u8(row_ptrs[r] + xoff);
+            uint8x8_t rv = is_bgr ? p.val[2] : p.val[0];
+            uint8x8_t gv = p.val[1];
+            uint8x8_t bv = is_bgr ? p.val[0] : p.val[2];
+            int16x8_t rg = vreinterpretq_s16_u16(vsubl_u8(rv, gv));
+            int16x8_t bg = vreinterpretq_s16_u16(vsubl_u8(bv, gv));
+            int16x8_t gm = vreinterpretq_s16_u16(vsubl_u8(gv, vget_low_u8(u128q)));
             int16x4_t rgl = vget_low_s16(rg), bgl = vget_low_s16(bg);
             int32x4_t ylo = vmlal_laneq_s16(vmull_laneq_s16(rgl, vc, 0), bgl, vc, 1);
             int32x4_t yhi = vmlal_high_laneq_s16(vmull_high_laneq_s16(rg, vc, 0), bg, vc, 1);
@@ -866,6 +1008,7 @@ static void encode_edge_mcu_neon(
 {
     const int w = st->width, h = st->height, stride = st->stride;
     const fjpeg_subsamp_t ss = st->subsamp;
+    const fjpeg_pixfmt_t pixfmt = st->pixfmt;
     const fjpeg_quant_t *ql = &st->ctx->q_luma;
     const fjpeg_quant_t *qc = &st->ctx->q_chroma;
     const int mcu_w = (ss == FJPEG_SUBSAMP_420 || ss == FJPEG_SUBSAMP_422) ? 16 : 8;
@@ -909,7 +1052,9 @@ static void encode_edge_mcu_neon(
             const uint8_t *row = st->src + (size_t)sy * (size_t)stride;
             for (int c = 0; c < 8; c++) {
                 int sx = base_x + c; if (sx >= w) sx = w - 1;
-                rgb_to_ycc_px_s(row[sx*3], row[sx*3+1], row[sx*3+2],
+                uint8_t pr, pg, pb;
+                fjpeg_load_rgb_px(row, sx, pixfmt, &pr, &pg, &pb);
+                rgb_to_ycc_px_s(pr, pg, pb,
                                 &y_blk[0][r*8+c], &c_blk[0][r*8+c], &c_blk[1][r*8+c]);
             }
         }
@@ -926,8 +1071,11 @@ static void encode_edge_mcu_neon(
                 int sx0 = base_x + 2*c;     if (sx0 >= w) sx0 = w - 1;
                 int sx1 = base_x + 2*c + 1; if (sx1 >= w) sx1 = w - 1;
                 int16_t y0, cb0, cr0, y1, cb1, cr1;
-                rgb_to_ycc_px_s(row[sx0*3], row[sx0*3+1], row[sx0*3+2], &y0, &cb0, &cr0);
-                rgb_to_ycc_px_s(row[sx1*3], row[sx1*3+1], row[sx1*3+2], &y1, &cb1, &cr1);
+                uint8_t r0, g0, b0, r1, g1, b1;
+                fjpeg_load_rgb_px(row, sx0, pixfmt, &r0, &g0, &b0);
+                fjpeg_load_rgb_px(row, sx1, pixfmt, &r1, &g1, &b1);
+                rgb_to_ycc_px_s(r0, g0, b0, &y0, &cb0, &cr0);
+                rgb_to_ycc_px_s(r1, g1, b1, &y1, &cb1, &cr1);
                 int bx = 2 * c;
                 if (bx < 8) { y_blk[0][r*8+bx] = y0; y_blk[0][r*8+bx+1] = y1; }
                 else        { y_blk[1][r*8+bx-8] = y0; y_blk[1][r*8+bx-7] = y1; }
@@ -961,10 +1109,15 @@ static void encode_edge_mcu_neon(
                 int sx0 = base_x + 2*c;     if (sx0 >= w) sx0 = w - 1;
                 int sx1 = base_x + 2*c + 1; if (sx1 >= w) sx1 = w - 1;
                 int16_t y00, cb00, cr00, y01, cb01, cr01, y10, cb10, cr10, y11, cb11, cr11;
-                rgb_to_ycc_px_s(row0[sx0*3], row0[sx0*3+1], row0[sx0*3+2], &y00, &cb00, &cr00);
-                rgb_to_ycc_px_s(row0[sx1*3], row0[sx1*3+1], row0[sx1*3+2], &y01, &cb01, &cr01);
-                rgb_to_ycc_px_s(row1[sx0*3], row1[sx0*3+1], row1[sx0*3+2], &y10, &cb10, &cr10);
-                rgb_to_ycc_px_s(row1[sx1*3], row1[sx1*3+1], row1[sx1*3+2], &y11, &cb11, &cr11);
+                uint8_t r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11;
+                fjpeg_load_rgb_px(row0, sx0, pixfmt, &r00, &g00, &b00);
+                fjpeg_load_rgb_px(row0, sx1, pixfmt, &r01, &g01, &b01);
+                fjpeg_load_rgb_px(row1, sx0, pixfmt, &r10, &g10, &b10);
+                fjpeg_load_rgb_px(row1, sx1, pixfmt, &r11, &g11, &b11);
+                rgb_to_ycc_px_s(r00, g00, b00, &y00, &cb00, &cr00);
+                rgb_to_ycc_px_s(r01, g01, b01, &y01, &cb01, &cr01);
+                rgb_to_ycc_px_s(r10, g10, b10, &y10, &cb10, &cr10);
+                rgb_to_ycc_px_s(r11, g11, b11, &y11, &cb11, &cr11);
                 int bx = 2 * c;
                 int bi = y_bi + (bx >= 8 ? 1 : 0);
                 int bc = bx & 7;
@@ -1001,11 +1154,100 @@ static void encode_edge_mcu_neon(
 
 #define NEON_BATCH_MCUS 8
 
+static FJPEG_NOINLINE void emit_ycc_batch_rst_neon(
+    fjpeg_scan_state_t *st,
+    const int16_t (*zz_y)[64], const uint64_t *nz_y,
+    const int16_t (*zz_c)[64], const uint64_t *nz_c,
+    int cnt, int y_per_mcu,
+    uint64_t *cur_mcu, uint64_t total_mcus,
+    int rst_mcu_interval, int *rst_mcu_rem, int *rst_num,
+    int *last_dc_y, int *last_dc_cb, int *last_dc_cr,
+    fjpeg_tok_t **tok_ptr)
+{
+    int done = 0;
+    while (done < cnt) {
+        int step = cnt - done;
+        if (step > *rst_mcu_rem) step = *rst_mcu_rem;
+        if (!st->optimize_coding) {
+            if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
+            huff_batch_ycc(zz_y + done * y_per_mcu, nz_y + done * y_per_mcu,
+                           zz_c + done * 2, nz_c + done * 2, step, y_per_mcu,
+                           st->ctx, st->bw, last_dc_y, last_dc_cb, last_dc_cr);
+        } else {
+            *tok_ptr = record_batch_ycc(zz_y + done * y_per_mcu, nz_y + done * y_per_mcu,
+                                        zz_c + done * 2, nz_c + done * 2, step, y_per_mcu, *tok_ptr,
+                                        st->freq_dc_y, st->freq_ac_y,
+                                        st->freq_dc_c, st->freq_ac_c,
+                                        last_dc_y, last_dc_cb, last_dc_cr);
+        }
+        done += step;
+        *cur_mcu += (uint64_t)step;
+        *rst_mcu_rem -= step;
+        if (*rst_mcu_rem == 0) {
+            *rst_mcu_rem = rst_mcu_interval;
+            if (*cur_mcu < total_mcus) {
+                *last_dc_y = 0; *last_dc_cb = 0; *last_dc_cr = 0;
+                if (!st->optimize_coding) {
+                    fjpeg_bw_emit_restart(st->bw, *rst_num);
+                } else {
+                    *(*tok_ptr)++ = FJPEG_TOK_MAKE_RST(*rst_num);
+                }
+                *rst_num = (*rst_num + 1) & 7;
+            }
+        }
+    }
+}
+
+static FJPEG_NOINLINE void emit_gray_batch_rst_neon(
+    fjpeg_scan_state_t *st,
+    const int16_t (*zz_y)[64], const uint64_t *nz_y,
+    int cnt,
+    uint64_t *cur_mcu, uint64_t total_mcus,
+    int rst_mcu_interval, int *rst_mcu_rem, int *rst_num,
+    int *last_dc_y,
+    fjpeg_tok_t **tok_ptr)
+{
+    int done = 0;
+    while (done < cnt) {
+        int step = cnt - done;
+        if (step > *rst_mcu_rem) step = *rst_mcu_rem;
+        if (!st->optimize_coding) {
+            if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
+            huff_batch_gray(zz_y + done, nz_y + done, step,
+                            &st->ctx->h_dc_luma, &st->ctx->h_ac_luma,
+                            st->bw, last_dc_y);
+        } else {
+            for (int i = 0; i < step; i++) {
+                *tok_ptr = fjpeg_record_block_tokens_inline(*tok_ptr, zz_y[done + i], nz_y[done + i],
+                                                            last_dc_y, 0, st->freq_dc_y, st->freq_ac_y);
+            }
+        }
+        done += step;
+        *cur_mcu += (uint64_t)step;
+        *rst_mcu_rem -= step;
+        if (*rst_mcu_rem == 0) {
+            *rst_mcu_rem = rst_mcu_interval;
+            if (*cur_mcu < total_mcus) {
+                *last_dc_y = 0;
+                if (!st->optimize_coding) {
+                    fjpeg_bw_emit_restart(st->bw, *rst_num);
+                } else {
+                    *(*tok_ptr)++ = FJPEG_TOK_MAKE_RST(*rst_num);
+                }
+                *rst_num = (*rst_num + 1) & 7;
+            }
+        }
+    }
+}
+
 void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
     const int w = st->width;
     const int h = st->height;
     const int stride = st->stride;
     const fjpeg_subsamp_t ss = st->subsamp;
+    const fjpeg_pixfmt_t pixfmt = st->pixfmt;
+    const int is_rgba = (pixfmt == FJPEG_PIXFMT_RGBA || pixfmt == FJPEG_PIXFMT_BGRA);
+    const int is_bgr  = (pixfmt == FJPEG_PIXFMT_BGR24 || pixfmt == FJPEG_PIXFMT_BGRA);
     const fjpeg_quant_t *ql = &st->ctx->q_luma;
     const fjpeg_quant_t *qc = &st->ctx->q_chroma;
 
@@ -1019,8 +1261,11 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
     const int row_start = st->row_start;
     const int row_end   = (st->row_end > 0 && st->row_end < mcus_y) ? st->row_end : mcus_y;
     int last_dc_y = 0, last_dc_cb = 0, last_dc_cr = 0;
-    int rst_rows = st->restart_in_rows;
+    const int rst_rows = st->restart_in_rows;
+    const int rst_mcu_interval = st->restart_mcu_interval;
+    const uint64_t total_mcus = (uint64_t)mcus_x * (uint64_t)mcus_y;
     int rst_countdown = rst_rows;
+    int rst_mcu_rem = rst_mcu_interval;
     int rst_num = st->rst_start & 7;
     fjpeg_tok_t *tok_ptr = st->optimize_coding ? st->tok_buf : NULL;
 
@@ -1031,10 +1276,25 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
     uint64_t nz_y[NEON_BATCH_MCUS * 4];
     uint64_t nz_c[NEON_BATCH_MCUS * 2];
 
+    #define STEP_EDGE_RST_NEON() do { \
+        cur_mcu++; \
+        if (FJPEG_UNLIKELY(rst_mcu_interval > 0)) { \
+            if (--rst_mcu_rem == 0) { \
+                rst_mcu_rem = rst_mcu_interval; \
+                if (cur_mcu < total_mcus) { \
+                    last_dc_y = 0; last_dc_cb = 0; last_dc_cr = 0; \
+                    if (!st->optimize_coding) fjpeg_bw_emit_restart(st->bw, rst_num); \
+                    else *tok_ptr++ = FJPEG_TOK_MAKE_RST(rst_num); \
+                    rst_num = (rst_num + 1) & 7; \
+                } \
+            } \
+        } \
+    } while (0)
+
     for (int my = row_start; my < row_end; my++) {
         if (st->optimize_coding) {
             size_t used = (size_t)(tok_ptr - st->tok_buf);
-            size_t need = used + (size_t)mcus_x * 6u * 66u + 16u;
+            size_t need = used + (size_t)mcus_x * (6u * 66u + 1u) + 16u;
             if (need > st->tok_cap) {
                 fjpeg_scan_ensure_tok(st, need);
                 tok_ptr = st->tok_buf + used;
@@ -1042,9 +1302,11 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
         }
 
         const int base_y = my * mcu_h;
+        uint64_t cur_mcu = (uint64_t)my * (uint64_t)mcus_x;
         if (FJPEG_UNLIKELY(my >= full_y)) {
             for (int mx = 0; mx < mcus_x; mx++) {
                 encode_edge_mcu_neon(st, mx, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                STEP_EDGE_RST_NEON();
             }
         } else if (ss == FJPEG_SUBSAMP_420) {
             const uint8_t *row_ptrs[16];
@@ -1053,10 +1315,19 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
             for (int mx = 0; mx < full_x; mx += NEON_BATCH_MCUS) {
                 int cnt = full_x - mx;
                 if (cnt > NEON_BATCH_MCUS) cnt = NEON_BATCH_MCUS;
-                neon_color_batch_420(row_ptrs, mx, cnt, y_blks, c_blks);
+                if (FJPEG_UNLIKELY(is_rgba)) {
+                    neon_color_batch_420_rgba(row_ptrs, mx, cnt, is_bgr, y_blks, c_blks);
+                } else {
+                    neon_color_batch_420(row_ptrs, mx, cnt, is_bgr, y_blks, c_blks);
+                }
                 neon_fdct_quant_zz_batch((const int16_t (*)[64])y_blks, cnt * 4, ql, zz_y, nz_y);
                 neon_fdct_quant_zz_chroma_batch((const int16_t (*)[64])c_blks, cnt * 2, qc, zz_c, nz_c);
-                if (!st->optimize_coding) {
+                if (FJPEG_UNLIKELY(rst_mcu_interval > 0)) {
+                    emit_ycc_batch_rst_neon(st, (const int16_t (*)[64])zz_y, nz_y,
+                                            (const int16_t (*)[64])zz_c, nz_c, cnt, 4,
+                                            &cur_mcu, total_mcus, rst_mcu_interval, &rst_mcu_rem, &rst_num,
+                                            &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                } else if (!st->optimize_coding) {
                     if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_ycc((const int16_t (*)[64])zz_y, nz_y,
                                    (const int16_t (*)[64])zz_c, nz_c, cnt, 4,
@@ -1069,7 +1340,10 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
                                                &last_dc_y, &last_dc_cb, &last_dc_cr);
                 }
             }
-            if (full_x < mcus_x) encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+            if (full_x < mcus_x) {
+                encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                STEP_EDGE_RST_NEON();
+            }
         } else if (ss == FJPEG_SUBSAMP_422) {
             const uint8_t *row_ptrs[8];
             for (int i = 0; i < 8; i++) row_ptrs[i] = st->src + (size_t)(base_y + i) * (size_t)stride;
@@ -1077,10 +1351,19 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
             for (int mx = 0; mx < full_x; mx += NEON_BATCH_MCUS) {
                 int cnt = full_x - mx;
                 if (cnt > NEON_BATCH_MCUS) cnt = NEON_BATCH_MCUS;
-                neon_color_batch_422(row_ptrs, mx, cnt, y_blks, c_blks);
+                if (FJPEG_UNLIKELY(is_rgba)) {
+                    neon_color_batch_422_rgba(row_ptrs, mx, cnt, is_bgr, y_blks, c_blks);
+                } else {
+                    neon_color_batch_422(row_ptrs, mx, cnt, is_bgr, y_blks, c_blks);
+                }
                 neon_fdct_quant_zz_batch((const int16_t (*)[64])y_blks, cnt * 2, ql, zz_y, nz_y);
                 neon_fdct_quant_zz_chroma_batch((const int16_t (*)[64])c_blks, cnt * 2, qc, zz_c, nz_c);
-                if (!st->optimize_coding) {
+                if (FJPEG_UNLIKELY(rst_mcu_interval > 0)) {
+                    emit_ycc_batch_rst_neon(st, (const int16_t (*)[64])zz_y, nz_y,
+                                            (const int16_t (*)[64])zz_c, nz_c, cnt, 2,
+                                            &cur_mcu, total_mcus, rst_mcu_interval, &rst_mcu_rem, &rst_num,
+                                            &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                } else if (!st->optimize_coding) {
                     if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_ycc((const int16_t (*)[64])zz_y, nz_y,
                                    (const int16_t (*)[64])zz_c, nz_c, cnt, 2,
@@ -1093,7 +1376,10 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
                                                &last_dc_y, &last_dc_cb, &last_dc_cr);
                 }
             }
-            if (full_x < mcus_x) encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+            if (full_x < mcus_x) {
+                encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                STEP_EDGE_RST_NEON();
+            }
         } else if (ss == FJPEG_SUBSAMP_444) {
             const uint8_t *row_ptrs[8];
             for (int i = 0; i < 8; i++) row_ptrs[i] = st->src + (size_t)(base_y + i) * (size_t)stride;
@@ -1101,10 +1387,19 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
             for (int mx = 0; mx < full_x; mx += NEON_BATCH_MCUS) {
                 int cnt = full_x - mx;
                 if (cnt > NEON_BATCH_MCUS) cnt = NEON_BATCH_MCUS;
-                neon_color_batch_444(row_ptrs, mx, cnt, y_blks, c_blks);
+                if (FJPEG_UNLIKELY(is_rgba)) {
+                    neon_color_batch_444_rgba(row_ptrs, mx, cnt, is_bgr, y_blks, c_blks);
+                } else {
+                    neon_color_batch_444(row_ptrs, mx, cnt, is_bgr, y_blks, c_blks);
+                }
                 neon_fdct_quant_zz_batch((const int16_t (*)[64])y_blks, cnt,     ql, zz_y, nz_y);
                 neon_fdct_quant_zz_chroma_batch((const int16_t (*)[64])c_blks, cnt * 2, qc, zz_c, nz_c);
-                if (!st->optimize_coding) {
+                if (FJPEG_UNLIKELY(rst_mcu_interval > 0)) {
+                    emit_ycc_batch_rst_neon(st, (const int16_t (*)[64])zz_y, nz_y,
+                                            (const int16_t (*)[64])zz_c, nz_c, cnt, 1,
+                                            &cur_mcu, total_mcus, rst_mcu_interval, &rst_mcu_rem, &rst_num,
+                                            &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                } else if (!st->optimize_coding) {
                     if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_ycc((const int16_t (*)[64])zz_y, nz_y,
                                    (const int16_t (*)[64])zz_c, nz_c, cnt, 1,
@@ -1117,7 +1412,10 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
                                                &last_dc_y, &last_dc_cb, &last_dc_cr);
                 }
             }
-            if (full_x < mcus_x) encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+            if (full_x < mcus_x) {
+                encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                STEP_EDGE_RST_NEON();
+            }
         } else { /* GRAY */
             const uint8_t *row_ptrs[8];
             for (int i = 0; i < 8; i++) row_ptrs[i] = st->src + (size_t)(base_y + i) * (size_t)stride;
@@ -1126,7 +1424,11 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
                 int cnt = full_x - mx;
                 if (cnt > NEON_BATCH_MCUS * 4) cnt = NEON_BATCH_MCUS * 4;
                 neon_gray_fdct_quant_zz_batch(row_ptrs, mx, cnt, ql, zz_y, nz_y);
-                if (!st->optimize_coding) {
+                if (FJPEG_UNLIKELY(rst_mcu_interval > 0)) {
+                    emit_gray_batch_rst_neon(st, (const int16_t (*)[64])zz_y, nz_y, cnt,
+                                             &cur_mcu, total_mcus, rst_mcu_interval, &rst_mcu_rem, &rst_num,
+                                             &last_dc_y, &tok_ptr);
+                } else if (!st->optimize_coding) {
                     if (FJPEG_UNLIKELY(st->bw->raw_ptr >= st->bw->raw_flush_limit)) fjpeg_bw_flush_raw(st->bw);
                     huff_batch_gray((const int16_t (*)[64])zz_y, nz_y, cnt,
                                     &st->ctx->h_dc_luma, &st->ctx->h_ac_luma,
@@ -1138,8 +1440,12 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
                     }
                 }
             }
-            if (full_x < mcus_x) encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+            if (full_x < mcus_x) {
+                encode_edge_mcu_neon(st, full_x, my, &last_dc_y, &last_dc_cb, &last_dc_cr, &tok_ptr);
+                STEP_EDGE_RST_NEON();
+            }
         }
+    #undef STEP_EDGE_RST_NEON
 
         if (rst_rows > 0 && my + 1 < mcus_y) {
             if (--rst_countdown == 0) {
