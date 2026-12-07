@@ -238,27 +238,27 @@ FJPEG_INLINE void fjpeg_huff_encode_block_inline(
 #endif
 }
 
-/* Precomputed token bits (nbits | (nbits<<8) | (extra<<16)) for val in [-64..+63] */
+/* Precomputed compact token bits (nbits | (extra<<16)) for val in [-64..+63] (bits [15:8] = 0!) */
 static const uint32_t fjpeg_val_tok_lut[128] = {
-    0x003F0707u, 0x00000606u, 0x00010606u, 0x00020606u, 0x00030606u, 0x00040606u, 0x00050606u, 0x00060606u,
-    0x00070606u, 0x00080606u, 0x00090606u, 0x000A0606u, 0x000B0606u, 0x000C0606u, 0x000D0606u, 0x000E0606u,
-    0x000F0606u, 0x00100606u, 0x00110606u, 0x00120606u, 0x00130606u, 0x00140606u, 0x00150606u, 0x00160606u,
-    0x00170606u, 0x00180606u, 0x00190606u, 0x001A0606u, 0x001B0606u, 0x001C0606u, 0x001D0606u, 0x001E0606u,
-    0x001F0606u, 0x00000505u, 0x00010505u, 0x00020505u, 0x00030505u, 0x00040505u, 0x00050505u, 0x00060505u,
-    0x00070505u, 0x00080505u, 0x00090505u, 0x000A0505u, 0x000B0505u, 0x000C0505u, 0x000D0505u, 0x000E0505u,
-    0x000F0505u, 0x00000404u, 0x00010404u, 0x00020404u, 0x00030404u, 0x00040404u, 0x00050404u, 0x00060404u,
-    0x00070404u, 0x00000303u, 0x00010303u, 0x00020303u, 0x00030303u, 0x00000202u, 0x00010202u, 0x00000101u,
-    0x00000000u, 0x00010101u, 0x00020202u, 0x00030202u, 0x00040303u, 0x00050303u, 0x00060303u, 0x00070303u,
-    0x00080404u, 0x00090404u, 0x000A0404u, 0x000B0404u, 0x000C0404u, 0x000D0404u, 0x000E0404u, 0x000F0404u,
-    0x00100505u, 0x00110505u, 0x00120505u, 0x00130505u, 0x00140505u, 0x00150505u, 0x00160505u, 0x00170505u,
-    0x00180505u, 0x00190505u, 0x001A0505u, 0x001B0505u, 0x001C0505u, 0x001D0505u, 0x001E0505u, 0x001F0505u,
-    0x00200606u, 0x00210606u, 0x00220606u, 0x00230606u, 0x00240606u, 0x00250606u, 0x00260606u, 0x00270606u,
-    0x00280606u, 0x00290606u, 0x002A0606u, 0x002B0606u, 0x002C0606u, 0x002D0606u, 0x002E0606u, 0x002F0606u,
-    0x00300606u, 0x00310606u, 0x00320606u, 0x00330606u, 0x00340606u, 0x00350606u, 0x00360606u, 0x00370606u,
-    0x00380606u, 0x00390606u, 0x003A0606u, 0x003B0606u, 0x003C0606u, 0x003D0606u, 0x003E0606u, 0x003F0606u,
+    0x003F0007u, 0x00000006u, 0x00010006u, 0x00020006u, 0x00030006u, 0x00040006u, 0x00050006u, 0x00060006u,
+    0x00070006u, 0x00080006u, 0x00090006u, 0x000A0006u, 0x000B0006u, 0x000C0006u, 0x000D0006u, 0x000E0006u,
+    0x000F0006u, 0x00100006u, 0x00110006u, 0x00120006u, 0x00130006u, 0x00140006u, 0x00150006u, 0x00160006u,
+    0x00170006u, 0x00180006u, 0x00190006u, 0x001A0006u, 0x001B0006u, 0x001C0006u, 0x001D0006u, 0x001E0006u,
+    0x001F0006u, 0x00000005u, 0x00010005u, 0x00020005u, 0x00030005u, 0x00040005u, 0x00050005u, 0x00060005u,
+    0x00070005u, 0x00080005u, 0x00090005u, 0x000A0005u, 0x000B0005u, 0x000C0005u, 0x000D0005u, 0x000E0005u,
+    0x000F0005u, 0x00000004u, 0x00010004u, 0x00020004u, 0x00030004u, 0x00040004u, 0x00050004u, 0x00060004u,
+    0x00070004u, 0x00000003u, 0x00010003u, 0x00020003u, 0x00030003u, 0x00000002u, 0x00010002u, 0x00000001u,
+    0x00000000u, 0x00010001u, 0x00020002u, 0x00030002u, 0x00040003u, 0x00050003u, 0x00060003u, 0x00070003u,
+    0x00080004u, 0x00090004u, 0x000A0004u, 0x000B0004u, 0x000C0004u, 0x000D0004u, 0x000E0004u, 0x000F0004u,
+    0x00100005u, 0x00110005u, 0x00120005u, 0x00130005u, 0x00140005u, 0x00150005u, 0x00160005u, 0x00170005u,
+    0x00180005u, 0x00190005u, 0x001A0005u, 0x001B0005u, 0x001C0005u, 0x001D0005u, 0x001E0005u, 0x001F0005u,
+    0x00200006u, 0x00210006u, 0x00220006u, 0x00230006u, 0x00240006u, 0x00250006u, 0x00260006u, 0x00270006u,
+    0x00280006u, 0x00290006u, 0x002A0006u, 0x002B0006u, 0x002C0006u, 0x002D0006u, 0x002E0006u, 0x002F0006u,
+    0x00300006u, 0x00310006u, 0x00320006u, 0x00330006u, 0x00340006u, 0x00350006u, 0x00360006u, 0x00370006u,
+    0x00380006u, 0x00390006u, 0x003A0006u, 0x003B0006u, 0x003C0006u, 0x003D0006u, 0x003E0006u, 0x003F0006u,
 };
 
-/* Inline fast compact-token recorder for 2-pass optimal Huffman (LSB-first nzmask + CTZ + LUT) */
+/* Inline fast compact-token recorder for 2-pass optimal Huffman (2-symbol parallel CTZ + LUT) */
 FJPEG_INLINE fjpeg_tok_t *fjpeg_record_block_tokens_inline(
     fjpeg_tok_t *FJPEG_RESTRICT dst,
     const int16_t *FJPEG_RESTRICT zz,
@@ -268,15 +268,15 @@ FJPEG_INLINE fjpeg_tok_t *fjpeg_record_block_tokens_inline(
     uint64_t freq_dc[257],
     uint64_t freq_ac[257])
 {
-    const uint32_t tbl_dc_sh = (is_chroma ? 2u : 0u) << 12;
-    const uint32_t tbl_ac_sh = (is_chroma ? 3u : 1u) << 12;
+    const uint32_t tbl_dc_sh = (is_chroma ? 2u : 0u) << 8;
+    const uint32_t tbl_ac_sh = (is_chroma ? 3u : 1u) << 8;
+    const uint32_t *FJPEG_RESTRICT val_mid = fjpeg_val_tok_lut + 64;
 
     int dc = zz[0];
     int diff = dc - *last_dc;
     *last_dc = dc;
-    uint32_t doff = (uint32_t)(diff + 64);
-    if (FJPEG_LIKELY(doff < 128u)) {
-        uint32_t vt = fjpeg_val_tok_lut[doff];
+    if (FJPEG_LIKELY((uint32_t)(diff + 64) < 128u)) {
+        uint32_t vt = val_mid[diff];
         freq_dc[vt & 15u]++;
         *dst++ = vt | tbl_dc_sh;
     } else {
@@ -285,7 +285,7 @@ FJPEG_INLINE fjpeg_tok_t *fjpeg_record_block_tokens_inline(
         uint32_t nbits = (uint32_t)(32 - __builtin_clz(av));
         uint32_t extra = (uint32_t)(diff + m) & ((1u << nbits) - 1u);
         freq_dc[nbits]++;
-        *dst++ = nbits | (nbits << 8) | tbl_dc_sh | (extra << 16);
+        *dst++ = nbits | tbl_dc_sh | (extra << 16);
     }
 
     uint64_t ac_mask = nzmask >> 1;
@@ -298,21 +298,52 @@ FJPEG_INLINE fjpeg_tok_t *fjpeg_record_block_tokens_inline(
     const int16_t *FJPEG_RESTRICT ac_zz = zz + 1;
     int next_exp = 0;
     if (FJPEG_LIKELY((nzmask & 1ULL) != 0ULL)) {
-        do {
-            int idx = __builtin_ctzll(ac_mask);
-            ac_mask &= ac_mask - 1;
-            uint32_t run = (uint32_t)(idx - next_exp);
-            next_exp = idx + 1;
-            while (FJPEG_UNLIKELY(run >= 16u)) {
+        uint64_t m1 = ac_mask & (ac_mask - 1);
+        while (m1) {
+            int i0 = __builtin_ctzll(ac_mask);
+            int i1 = __builtin_ctzll(m1);
+            ac_mask = m1 & (m1 - 1);
+            m1 = ac_mask & (ac_mask - 1);
+            uint32_t r0 = (uint32_t)(i0 - next_exp);
+            uint32_t r1 = (uint32_t)(i1 - i0 - 1);
+            next_exp = i1 + 1;
+            if (FJPEG_LIKELY((r0 | r1) < 16u)) {
+                uint32_t vt0 = val_mid[ac_zz[i0]];
+                uint32_t vt1 = val_mid[ac_zz[i1]];
+                uint32_t rs0 = r0 << 4;
+                uint32_t rs1 = r1 << 4;
+                freq_ac[rs0 | (vt0 & 15u)]++;
+                freq_ac[rs1 | (vt1 & 15u)]++;
+                dst[0] = vt0 | rs0 | tbl_ac_sh;
+                dst[1] = vt1 | rs1 | tbl_ac_sh;
+                dst += 2;
+            } else {
+                while (r0 >= 16u) { freq_ac[0xF0]++; *dst++ = 0xF0u | tbl_ac_sh; r0 -= 16u; }
+                uint32_t vt0 = val_mid[ac_zz[i0]];
+                uint32_t rs0 = r0 << 4;
+                freq_ac[rs0 | (vt0 & 15u)]++;
+                *dst++ = vt0 | rs0 | tbl_ac_sh;
+                while (r1 >= 16u) { freq_ac[0xF0]++; *dst++ = 0xF0u | tbl_ac_sh; r1 -= 16u; }
+                uint32_t vt1 = val_mid[ac_zz[i1]];
+                uint32_t rs1 = r1 << 4;
+                freq_ac[rs1 | (vt1 & 15u)]++;
+                *dst++ = vt1 | rs1 | tbl_ac_sh;
+            }
+        }
+        if (ac_mask) {
+            int i0 = __builtin_ctzll(ac_mask);
+            uint32_t r0 = (uint32_t)(i0 - next_exp);
+            next_exp = i0 + 1;
+            while (FJPEG_UNLIKELY(r0 >= 16u)) {
                 freq_ac[0xF0]++;
                 *dst++ = 0xF0u | tbl_ac_sh;
-                run -= 16u;
+                r0 -= 16u;
             }
-            uint32_t rsh = run << 4;
-            uint32_t vt = fjpeg_val_tok_lut[(uint32_t)(ac_zz[idx] + 64)];
-            freq_ac[rsh | (vt & 15u)]++;
-            *dst++ = vt | rsh | tbl_ac_sh;
-        } while (ac_mask);
+            uint32_t vt0 = val_mid[ac_zz[i0]];
+            uint32_t rs0 = r0 << 4;
+            freq_ac[rs0 | (vt0 & 15u)]++;
+            *dst++ = vt0 | rs0 | tbl_ac_sh;
+        }
     } else {
         while (ac_mask) {
             int idx = __builtin_ctzll(ac_mask);
@@ -325,9 +356,8 @@ FJPEG_INLINE fjpeg_tok_t *fjpeg_record_block_tokens_inline(
                 run -= 16u;
             }
             int v = ac_zz[idx];
-            uint32_t voff = (uint32_t)(v + 64);
-            if (FJPEG_LIKELY(voff < 128u)) {
-                uint32_t vt = fjpeg_val_tok_lut[voff];
+            if (FJPEG_LIKELY((uint32_t)(v + 64) < 128u)) {
+                uint32_t vt = val_mid[v];
                 uint32_t rsh = run << 4;
                 freq_ac[rsh | (vt & 15u)]++;
                 *dst++ = vt | rsh | tbl_ac_sh;
@@ -338,7 +368,7 @@ FJPEG_INLINE fjpeg_tok_t *fjpeg_record_block_tokens_inline(
                 uint32_t extra = (uint32_t)(v + m) & ((1u << nbits) - 1u);
                 uint32_t sym = (run << 4) | nbits;
                 freq_ac[sym]++;
-                *dst++ = sym | (nbits << 8) | tbl_ac_sh | (extra << 16);
+                *dst++ = sym | tbl_ac_sh | (extra << 16);
             }
         }
     }

@@ -1405,7 +1405,7 @@ static void fixup_dc_tok(fjpeg_tok_t *tok_slot, uint64_t freq_dc[257], int prev_
     }
     freq_dc[old_nbits]--;
     freq_dc[new_nbits]++;
-    *tok_slot = FJPEG_TOK_MAKE(tbl_id, new_nbits, new_nbits, new_extra);
+    *tok_slot = FJPEG_TOK_MAKE(tbl_id, new_nbits, new_extra);
 }
 
 /* ---------------- Public Encode Entrypoint ---------------- */
@@ -1695,7 +1695,7 @@ int fjpeg_encode(
                                     if (ss != FJPEG_SUBSAMP_GRAY) {
                                         int c_found = 0;
                                         for (size_t k = 1; k < nt; k++) {
-                                            if (!(toks[k] & FJPEG_TOK_RST_FLAG) && (((toks[k] >> 12) & 3u) == 2u)) {
+                                            if (!(toks[k] & FJPEG_TOK_RST_FLAG) && (((toks[k] >> 8) & 3u) == 2u)) {
                                                 fixup_dc_tok(&toks[k], w->st.freq_dc_c,
                                                              (c_found == 0) ? prev_cb : prev_cr, 2u);
                                                 if (++c_found == 2) break;

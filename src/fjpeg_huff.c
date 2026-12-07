@@ -3,8 +3,8 @@
 #include <stddef.h>
 #include <string.h>
 
-#if defined(__x86_64__) && !defined(_WIN32)
-/* Compile-time ABI offset checks matching src/fjpeg_huff_x64.S */
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(_WIN32)
+/* Compile-time ABI offset checks matching src/fjpeg_huff_x64.S and src/fjpeg_huff_arm64.S */
 _Static_assert(offsetof(fjpeg_bitwriter_t, bitbuf)  == 0,    "OFF_BW_BITBUF");
 _Static_assert(offsetof(fjpeg_bitwriter_t, bits)    == 8,    "OFF_BW_BITS");
 _Static_assert(offsetof(fjpeg_bitwriter_t, raw_ptr) == 16,   "OFF_BW_RAWPTR");
@@ -52,7 +52,31 @@ uint8_t *fjpeg_stuff_ff_neon(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
     const uint8_t *end = src + len;
     const uint8x16_t vff = vdupq_n_u8(0xFF);
 
-    /* 16-byte loop: vmaxvq_u8 != 0xFF (94%+ predicted taken) + 4-bit nibblemask vshrn_n_u16 on hit! */
+    /* 32-byte 2x-unrolled loop: 1 vmaxvq_u8 across 32B (88%+ no-0xFF fast path) */
+    while (src + 32 <= end) {
+        uint8x16_t v0 = vld1q_u8(src);
+        uint8x16_t v1 = vld1q_u8(src + 16);
+        vst1q_u8(dst, v0);
+        vst1q_u8(dst + 16, v1);
+        if (FJPEG_LIKELY(vmaxvq_u8(vmaxq_u8(v0, v1)) != 0xFF)) {
+            dst += 32;
+            src += 32;
+        } else {
+            uint64_t m0 = vget_lane_u64(
+                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vceqq_u8(v0, vff)), 4)), 0);
+            int k;
+            if (m0 != 0) {
+                k = __builtin_ctzll(m0) >> 2;
+            } else {
+                uint64_t m1 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vceqq_u8(v1, vff)), 4)), 0);
+                k = 16 + (__builtin_ctzll(m1) >> 2);
+            }
+            dst[k + 1] = 0x00;
+            dst += k + 2;
+            src += k + 1;
+        }
+    }
     while (src + 16 <= end) {
         uint8x16_t v0 = vld1q_u8(src);
         vst1q_u8(dst, v0);
@@ -178,7 +202,7 @@ void fjpeg_bw_append_raw_shifted(
 
 #if defined(__aarch64__) || defined(_M_ARM64)
     if (bw->isa == FJPEG_ISA_NEON && len >= 33u) {
-        /* Emit byte 0 so src[-1] is always valid for 16-byte SIMD shifted stuffing */
+        /* Emit byte 0 so src[-1] is always valid for 32-byte/16-byte SIMD shifted stuffing */
         uint8_t b0 = (uint8_t)((bitbuf << (8u - s)) | ((uint64_t)src[0] >> s));
         *dst++ = b0;
         if (FJPEG_UNLIKELY(b0 == 0xFF)) *dst++ = 0x00;
@@ -186,6 +210,32 @@ void fjpeg_bw_append_raw_shifted(
         const int8x16_t v_rsh = vdupq_n_s8(-(int8_t)s);
         const int8x16_t v_lsh = vdupq_n_s8((int8_t)(8u - s));
         const uint8x16_t vff  = vdupq_n_u8(0xFF);
+        while (src + 32 <= end) {
+            uint8x16_t c0 = vld1q_u8(src),      p0 = vld1q_u8(src - 1);
+            uint8x16_t c1 = vld1q_u8(src + 16), p1 = vld1q_u8(src + 15);
+            uint8x16_t o0 = vorrq_u8(vshlq_u8(c0, v_rsh), vshlq_u8(p0, v_lsh));
+            uint8x16_t o1 = vorrq_u8(vshlq_u8(c1, v_rsh), vshlq_u8(p1, v_lsh));
+            vst1q_u8(dst, o0);
+            vst1q_u8(dst + 16, o1);
+            if (FJPEG_LIKELY(vmaxvq_u8(vmaxq_u8(o0, o1)) != 0xFF)) {
+                dst += 32;
+                src += 32;
+            } else {
+                uint64_t m0 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vceqq_u8(o0, vff)), 4)), 0);
+                int k;
+                if (m0 != 0) {
+                    k = __builtin_ctzll(m0) >> 2;
+                } else {
+                    uint64_t m1 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vceqq_u8(o1, vff)), 4)), 0);
+                    k = 16 + (__builtin_ctzll(m1) >> 2);
+                }
+                dst[k + 1] = 0x00;
+                dst += k + 2;
+                src += k + 1;
+            }
+        }
         while (src + 16 <= end) {
             uint8x16_t cur  = vld1q_u8(src);
             uint8x16_t prev = vld1q_u8(src - 1);
@@ -206,7 +256,15 @@ void fjpeg_bw_append_raw_shifted(
         bitbuf = (uint64_t)src[-1];
     } else
 #elif defined(__x86_64__) || defined(_M_X64)
-    if ((bw->isa == FJPEG_ISA_AVX2 || bw->isa == FJPEG_ISA_AVX512) && len >= 65u) {
+    if (bw->isa == FJPEG_ISA_AVX512 && len >= 65u) {
+        uint8_t b0 = (uint8_t)((bitbuf << (8u - s)) | ((uint64_t)src[0] >> s));
+        *dst++ = b0;
+        if (FJPEG_UNLIKELY(b0 == 0xFF)) *dst++ = 0x00;
+        const uint8_t *sp = src + 1;
+        dst = fjpeg_stuff_ff_shifted_avx512(dst, &sp, end, s);
+        src = sp;
+        bitbuf = (uint64_t)src[-1];
+    } else if (bw->isa == FJPEG_ISA_AVX2 && len >= 65u) {
         uint8_t b0 = (uint8_t)((bitbuf << (8u - s)) | ((uint64_t)src[0] >> s));
         *dst++ = b0;
         if (FJPEG_UNLIKELY(b0 == 0xFF)) *dst++ = 0x00;
@@ -387,100 +445,116 @@ void fjpeg_huff_emit_tokens(
     const fjpeg_huff_t *h_dc_c,
     const fjpeg_huff_t *h_ac_c)
 {
-    FJPEG_ALIGN(64) uint32_t flat[1024];
+    /* Pre-shifted 64-bit flat LUT:
+     *   bits [5:0]  = ehufsi[s] + xlen  (1..27; pair sum <= 54 < 64!)
+     *   bits [63:6] = ehufco[s] << xlen (low xlen bits are 0 -> OR directly with extra_bits!)
+     * Eliminates ALL per-token extra_len extraction, shift-by-xlen, and hlen+xlen addition!
+     */
+    FJPEG_ALIGN(64) uint64_t flat[1024];
     const fjpeg_huff_t *tbls[4] = { h_dc_y, h_ac_y, h_dc_c, h_ac_c };
     for (int t = 0; t < 4; t++) {
         for (int s = 0; s < 256; s++) {
-            flat[(t << 8) + s] = (tbls[t]->ehufco[s] << 5) | tbls[t]->ehufsi[s];
+            uint32_t hlen = tbls[t]->ehufsi[s];
+            uint32_t xlen = (uint32_t)(s & 15);
+            uint64_t pre  = (uint64_t)tbls[t]->ehufco[s] << xlen;
+            flat[(t << 8) + s] = (pre << 6) | (uint64_t)(hlen + xlen);
         }
     }
 
-    uint64_t bitbuf = bw->bitbuf;
-    uint32_t bits = bw->bits;
-    uint8_t *raw_ptr = bw->raw_ptr;
-    uint8_t *limit = bw->raw_flush_limit;
+    fjpeg_bw_flush_complete_bytes(bw);
 
     size_t i = 0;
-    /* Unroll 4 tokens per outer check (2 flushes of 2 tokens each, bottom-aligned!) */
     while (i + 3 < n_toks) {
-        if (FJPEG_UNLIKELY(raw_ptr >= limit)) {
-            bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
+        if (FJPEG_UNLIKELY(bw->raw_ptr >= bw->raw_flush_limit)) {
             fjpeg_bw_flush_raw(bw);
-            raw_ptr = bw->raw_ptr;
         }
+        size_t avail_bytes = (bw->raw_ptr < bw->raw_flush_limit)
+                               ? (size_t)(bw->raw_flush_limit - bw->raw_ptr)
+                               : 0u;
+        size_t max_quads = avail_bytes >> 4; /* <= 16 bytes emitted per 4 tokens */
+        size_t rem_quads = (n_toks - i) >> 2;
+        if (max_quads > rem_quads) max_quads = rem_quads;
 
-        uint32_t t0 = toks[i];
-        uint32_t t1 = toks[i + 1];
-        uint32_t t2 = toks[i + 2];
-        uint32_t t3 = toks[i + 3];
-        if (FJPEG_UNLIKELY((t0 | t1 | t2 | t3) & FJPEG_TOK_RST_FLAG)) {
-            bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
-            for (int k = 0; k < 4; k++) {
-                uint32_t tk = toks[i++];
-                if (tk & FJPEG_TOK_RST_FLAG) {
-                    fjpeg_bw_emit_restart(bw, (int)(tk & 7u));
-                } else {
-                    uint64_t e = flat[((tk >> 4) & 0x300u) | (tk & 0xFFu)];
-                    uint32_t hlen = (uint32_t)(e & 31u);
-                    uint32_t xlen = (tk >> 8) & 15u;
-                    uint64_t comb = ((e >> 5) << xlen) | (tk >> 16);
-                    BWB_PUT(bw->bitbuf, bw->bits, comb, hlen + xlen);
-                    BWB_FLUSH(bw->bitbuf, bw->bits, bw->raw_ptr);
+        if (FJPEG_LIKELY(max_quads > 0u)) {
+            size_t done = 0;
+#if defined(__aarch64__) && !defined(_WIN32) && !defined(FJPEG_NO_ARM64_ASM)
+            if (bw->isa == FJPEG_ISA_NEON) {
+                done = fjpeg_huff_emit_tokens_fast_arm64(toks + i, max_quads, flat, bw);
+            } else
+#elif defined(__x86_64__) && !defined(_WIN32) && !defined(FJPEG_NO_X64_ASM)
+            if (bw->isa == FJPEG_ISA_AVX2 || bw->isa == FJPEG_ISA_AVX512) {
+                done = fjpeg_huff_emit_tokens_fast_bmi2(toks + i, max_quads, flat, bw);
+            } else
+#endif
+            {
+                uint64_t bitbuf = bw->bitbuf;
+                uint32_t bits = bw->bits;
+                uint8_t *raw_ptr = bw->raw_ptr;
+                const fjpeg_tok_t *p = toks + i;
+                for (size_t q = 0; q < max_quads; q++) {
+                    uint32_t t0 = p[0], t1 = p[1], t2 = p[2], t3 = p[3];
+                    if (FJPEG_UNLIKELY((t0 | t1 | t2 | t3) & FJPEG_TOK_RST_FLAG)) break;
+                    uint64_t e0 = flat[t0 & 0x3FFu];
+                    uint64_t e1 = flat[t1 & 0x3FFu];
+                    uint64_t e2 = flat[t2 & 0x3FFu];
+                    uint64_t e3 = flat[t3 & 0x3FFu];
+                    uint64_t c0 = (e0 >> 6) | (uint64_t)(t0 >> 16);
+                    uint64_t c1 = (e1 >> 6) | (uint64_t)(t1 >> 16);
+                    uint64_t c2 = (e2 >> 6) | (uint64_t)(t2 >> 16);
+                    uint64_t c3 = (e3 >> 6) | (uint64_t)(t3 >> 16);
+                    uint64_t c01 = (c0 << (e1 & 63u)) | c1;
+                    uint32_t l01 = (uint32_t)((e0 + e1) & 63u);
+                    uint64_t c23 = (c2 << (e3 & 63u)) | c3;
+                    uint32_t l23 = (uint32_t)((e2 + e3) & 63u);
+                    uint32_t l0123 = l01 + l23;
+                    if (FJPEG_LIKELY(l0123 <= 56u)) {
+                        uint64_t c0123 = (c01 << l23) | c23;
+                        bitbuf = (bitbuf << l0123) | c0123;
+                        bits += l0123;
+                        BWB_FLUSH(bitbuf, bits, raw_ptr);
+                    } else {
+                        bitbuf = (bitbuf << l01) | c01;
+                        bits += l01;
+                        BWB_FLUSH(bitbuf, bits, raw_ptr);
+                        bitbuf = (bitbuf << l23) | c23;
+                        bits += l23;
+                        BWB_FLUSH(bitbuf, bits, raw_ptr);
+                    }
+                    p += 4;
+                    done += 4;
                 }
+                bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
             }
-            bitbuf = bw->bitbuf; bits = bw->bits; raw_ptr = bw->raw_ptr;
-            continue;
+            i += done;
+            if (done == max_quads * 4u) continue;
         }
 
-        /* Combine 4 tokens (c01 + c23) into ONE 64-bit flush when l01 + l23 <= 56 (99.9%+)! */
-        uint64_t e0 = flat[((t0 >> 4) & 0x300u) | (t0 & 0xFFu)];
-        uint64_t e1 = flat[((t1 >> 4) & 0x300u) | (t1 & 0xFFu)];
-        uint64_t e2 = flat[((t2 >> 4) & 0x300u) | (t2 & 0xFFu)];
-        uint64_t e3 = flat[((t3 >> 4) & 0x300u) | (t3 & 0xFFu)];
-        uint32_t hl0 = (uint32_t)(e0 & 31u), xl0 = (t0 >> 8) & 15u;
-        uint32_t hl1 = (uint32_t)(e1 & 31u), xl1 = (t1 >> 8) & 15u;
-        uint32_t hl2 = (uint32_t)(e2 & 31u), xl2 = (t2 >> 8) & 15u;
-        uint32_t hl3 = (uint32_t)(e3 & 31u), xl3 = (t3 >> 8) & 15u;
-        uint64_t c0 = ((e0 >> 5) << xl0) | (t0 >> 16);
-        uint64_t c1 = ((e1 >> 5) << xl1) | (t1 >> 16);
-        uint64_t c2 = ((e2 >> 5) << xl2) | (t2 >> 16);
-        uint64_t c3 = ((e3 >> 5) << xl3) | (t3 >> 16);
-        uint32_t l0 = hl0 + xl0, l1 = hl1 + xl1;
-        uint32_t l2 = hl2 + xl2, l3 = hl3 + xl3;
-        uint64_t c01 = (c0 << l1) | c1;
-        uint32_t l01 = l0 + l1;
-        uint64_t c23 = (c2 << l3) | c3;
-        uint32_t l23 = l2 + l3;
-        uint32_t l0123 = l01 + l23;
-        if (FJPEG_LIKELY(l0123 <= 56u)) {
-            uint64_t c0123 = (c01 << l23) | c23;
-            bitbuf = (bitbuf << l0123) | c0123;
-            bits += l0123;
-            BWB_FLUSH(bitbuf, bits, raw_ptr);
-        } else {
-            bitbuf = (bitbuf << l01) | c01;
-            bits += l01;
-            BWB_FLUSH(bitbuf, bits, raw_ptr);
-            bitbuf = (bitbuf << l23) | c23;
-            bits += l23;
-            BWB_FLUSH(bitbuf, bits, raw_ptr);
+        /* Stopped on a restart marker within the next 4 tokens (or tiny raw buffer) */
+        for (int k = 0; k < 4 && i < n_toks; k++) {
+            if (FJPEG_UNLIKELY(bw->raw_ptr >= bw->raw_flush_limit)) fjpeg_bw_flush_raw(bw);
+            uint32_t tk = toks[i++];
+            if (tk & FJPEG_TOK_RST_FLAG) {
+                fjpeg_bw_emit_restart(bw, (int)(tk & 7u));
+            } else {
+                uint64_t e = flat[tk & 0x3FFu];
+                uint32_t len = (uint32_t)(e & 63u);
+                uint64_t comb = (e >> 6) | (uint64_t)(tk >> 16);
+                BWB_PUT(bw->bitbuf, bw->bits, comb, len);
+                BWB_FLUSH(bw->bitbuf, bw->bits, bw->raw_ptr);
+            }
         }
-
-        i += 4;
     }
 
-    bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     while (i < n_toks) {
         if (FJPEG_UNLIKELY(bw->raw_ptr >= bw->raw_flush_limit)) fjpeg_bw_flush_raw(bw);
         uint32_t tk = toks[i++];
         if (tk & FJPEG_TOK_RST_FLAG) {
             fjpeg_bw_emit_restart(bw, (int)(tk & 7u));
         } else {
-            uint64_t e = flat[((tk >> 4) & 0x300u) | (tk & 0xFFu)];
-            uint32_t hlen = (uint32_t)(e & 31u);
-            uint32_t xlen = (tk >> 8) & 15u;
-            uint64_t comb = ((e >> 5) << xlen) | (tk >> 16);
-            BWB_PUT(bw->bitbuf, bw->bits, comb, hlen + xlen);
+            uint64_t e = flat[tk & 0x3FFu];
+            uint32_t len = (uint32_t)(e & 63u);
+            uint64_t comb = (e >> 6) | (uint64_t)(tk >> 16);
+            BWB_PUT(bw->bitbuf, bw->bits, comb, len);
             BWB_FLUSH(bw->bitbuf, bw->bits, bw->raw_ptr);
         }
     }

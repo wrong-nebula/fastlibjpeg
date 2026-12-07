@@ -758,6 +758,12 @@ static FJPEG_NOINLINE void huff_batch_ycc(
     fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
     int *FJPEG_RESTRICT p_dc_y, int *FJPEG_RESTRICT p_dc_cb, int *FJPEG_RESTRICT p_dc_cr)
 {
+#if defined(__aarch64__) && !defined(_WIN32) && !defined(FJPEG_NO_ARM64_ASM)
+    fjpeg_huff_batch_ycc_arm64(zz_y, nz_y, zz_c, nz_c, count, y_per_mcu,
+                               &ctx->h_dc_luma, &ctx->h_ac_luma,
+                               &ctx->h_dc_chroma, &ctx->h_ac_chroma,
+                               bw, p_dc_y, p_dc_cb, p_dc_cr);
+#else
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
@@ -790,6 +796,7 @@ static FJPEG_NOINLINE void huff_batch_ycc(
 
     bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     *p_dc_y = dc_y; *p_dc_cb = dc_cb; *p_dc_cr = dc_cr;
+#endif
 }
 
 static FJPEG_NOINLINE void huff_batch_gray(
@@ -799,6 +806,9 @@ static FJPEG_NOINLINE void huff_batch_gray(
     fjpeg_bitwriter_t *FJPEG_RESTRICT bw,
     int *FJPEG_RESTRICT p_dc_y)
 {
+#if defined(__aarch64__) && !defined(_WIN32) && !defined(FJPEG_NO_ARM64_ASM)
+    fjpeg_huff_batch_gray_arm64(zz_y, nz_y, count, hdc_y, hac_y, bw, p_dc_y);
+#else
     uint64_t bitbuf = bw->bitbuf;
     uint32_t bits = bw->bits;
     uint8_t *raw_ptr = bw->raw_ptr;
@@ -811,6 +821,7 @@ static FJPEG_NOINLINE void huff_batch_gray(
 
     bw->bitbuf = bitbuf; bw->bits = bits; bw->raw_ptr = raw_ptr;
     *p_dc_y = dc_y;
+#endif
 }
 
 static FJPEG_NOINLINE fjpeg_tok_t *record_batch_ycc(

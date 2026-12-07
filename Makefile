@@ -34,10 +34,10 @@ endif
 LIB_OBJS := build/fjpeg_core.o build/fjpeg_huff.o
 
 ifeq ($(UNAME_M),arm64)
-    LIB_OBJS += build/fjpeg_neon.o
+    LIB_OBJS += build/fjpeg_neon.o build/fjpeg_huff_arm64.o
 endif
 ifeq ($(UNAME_M),aarch64)
-    LIB_OBJS += build/fjpeg_neon.o
+    LIB_OBJS += build/fjpeg_neon.o build/fjpeg_huff_arm64.o
 endif
 ifeq ($(UNAME_M),x86_64)
     LIB_OBJS += build/fjpeg_avx2.o build/fjpeg_avx512.o build/fjpeg_huff_x64.o
@@ -59,6 +59,9 @@ build/fjpeg_huff.o: src/fjpeg_huff.c include/fjpeg.h src/fjpeg_internal.h src/fj
 build/fjpeg_neon.o: src/fjpeg_neon.c include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h | build
 	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) -c $< -o $@
 
+build/fjpeg_huff_arm64.o: src/fjpeg_huff_arm64.S | build
+	$(CC) $(EXTRA_ASFLAGS) -c $< -o $@
+
 build/fjpeg_avx2.o: src/fjpeg_avx2.c include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h | build
 	$(CC) $(CFLAGS_BASE) -mavx2 -mbmi -mbmi2 -mmovbe -mfma -c $< -o $@
 
@@ -66,7 +69,7 @@ build/fjpeg_avx512.o: src/fjpeg_avx512.c include/fjpeg.h src/fjpeg_internal.h sr
 	$(CC) $(CFLAGS_BASE) -mavx512f -mavx512bw -mavx512vl -mbmi -mbmi2 -mmovbe -mfma -c $< -o $@
 
 build/fjpeg_huff_x64.o: src/fjpeg_huff_x64.S | build
-	$(CC) -c $< -o $@
+	$(CC) $(EXTRA_ASFLAGS) -c $< -o $@
 
 build/bench_jpeg: bench/bench_jpeg.c $(LIB_OBJS) | build
 	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) $(JPEG_CFLAGS) $^ -o $@ $(JPEG_LIBS) -lm

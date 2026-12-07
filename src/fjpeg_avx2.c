@@ -5,12 +5,30 @@
 #include <immintrin.h>
 #include <string.h>
 
-/* ---------------- AVX2 32-Byte Speculative-Store 0xFF Byte-Stuffer ---------------- */
+/* ---------------- AVX2 64-Byte (2x-Unrolled) Speculative-Store 0xFF Byte-Stuffer ---------------- */
 
 uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len) {
     const uint8_t *end = src + len;
     const __m256i vff = _mm256_set1_epi8((char)0xFF);
 
+    while (src + 64 <= end) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, vff));
+        uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, vff));
+        uint64_t mask = (uint64_t)m0 | ((uint64_t)m1 << 32);
+        _mm256_storeu_si256((__m256i *)(dst + 0), v0);
+        _mm256_storeu_si256((__m256i *)(dst + 32), v1);
+        if (FJPEG_LIKELY(mask == 0)) {
+            dst += 64;
+            src += 64;
+        } else {
+            int k = __builtin_ctzll(mask);
+            dst[k + 1] = 0x00;
+            dst += k + 2;
+            src += k + 1;
+        }
+    }
     while (src + 32 <= end) {
         __m256i v = _mm256_loadu_si256((const __m256i *)src);
         uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vff));
@@ -48,7 +66,7 @@ uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_R
     return dst;
 }
 
-/* Fused AVX2 32-byte bit-shifted 0xFF byte-stuffer (for zero-DRI multi-threaded stitching) */
+/* Fused AVX2 64-byte (2x-unrolled) bit-shifted 0xFF byte-stuffer (for zero-DRI multi-threaded stitching) */
 uint8_t *fjpeg_stuff_ff_shifted_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t **p_src,
                                      const uint8_t *end, uint32_t s) {
     const uint8_t *src = *p_src;
@@ -58,6 +76,30 @@ uint8_t *fjpeg_stuff_ff_shifted_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t 
     const __m256i m_hi  = _mm256_set1_epi8((char)((0xFFu << (8u - s)) & 0xFFu));
     const __m256i vff   = _mm256_set1_epi8((char)0xFF);
 
+    while (src + 64 <= end) {
+        __m256i c0 = _mm256_loadu_si256((const __m256i *)(src +  0));
+        __m256i p0 = _mm256_loadu_si256((const __m256i *)(src -  1));
+        __m256i c1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        __m256i p1 = _mm256_loadu_si256((const __m256i *)(src + 31));
+        __m256i o0 = _mm256_or_si256(_mm256_and_si256(_mm256_srl_epi16(c0, v_rsh), m_lo),
+                                     _mm256_and_si256(_mm256_sll_epi16(p0, v_lsh), m_hi));
+        __m256i o1 = _mm256_or_si256(_mm256_and_si256(_mm256_srl_epi16(c1, v_rsh), m_lo),
+                                     _mm256_and_si256(_mm256_sll_epi16(p1, v_lsh), m_hi));
+        uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(o0, vff));
+        uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(o1, vff));
+        uint64_t mask = (uint64_t)m0 | ((uint64_t)m1 << 32);
+        _mm256_storeu_si256((__m256i *)(dst +  0), o0);
+        _mm256_storeu_si256((__m256i *)(dst + 32), o1);
+        if (FJPEG_LIKELY(mask == 0)) {
+            dst += 64;
+            src += 64;
+        } else {
+            int k = __builtin_ctzll(mask);
+            dst[k + 1] = 0x00;
+            dst += k + 2;
+            src += k + 1;
+        }
+    }
     while (src + 32 <= end) {
         __m256i cur  = _mm256_loadu_si256((const __m256i *)src);
         __m256i prev = _mm256_loadu_si256((const __m256i *)(src - 1));

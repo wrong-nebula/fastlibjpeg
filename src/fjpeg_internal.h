@@ -137,33 +137,20 @@ typedef struct {
 
 /* Compact token for 2-pass optimal Huffman encoding:
  * Each token is a uint32_t:
- *   - Normal symbol (DC or AC):
- *       bits [7:0]   = Huffman symbol (0..255: DC cat, or (run<<4)|cat, or EOB=0, ZRL=0xF0)
- *       bits [15:8]  = extra_len (0..11)
- *       bits [31:16] = extra_bits (0..2047)
- *   - Component / table switch & restart markers encoded cleanly per block!
- * Even faster: store separate compact token stream per block where:
- *   bit 31 = 0 -> normal symbol: bits [7:0]=sym, bits [11:8]=extra_len, bits [27:16]=extra_bits, bit 30=is_chroma, bit 29=is_dc
- *   bit 31 = 1 -> restart marker: bits [2:0] = rst_idx (0..7)
- * Wait: storing `is_chroma` and `is_dc` per block? Actually we know the exact MCU block
- * pattern (4:2:0 = Y,Y,Y,Y,Cb,Cr; 4:2:2 = Y,Y,Cb,Cr; 4:4:4 = Y,Cb,Cr; gray = Y),
- * and every block starts with 1 DC token followed by AC tokens ending with either EOB or
- * reaching k==63! Even simpler: store `uint32_t` token with:
- *   bits [7:0]   = sym (0..255)
- *   bits [11:8]  = extra_len (0..11)
- *   bits [13:12] = table_id (0=DC_Y, 1=AC_Y, 2=DC_C, 3=AC_C)
+ *   bits [7:0]   = sym (0..255: DC cat, (run<<4)|cat, EOB=0x00, or ZRL=0xF0)
+ *   bits [9:8]   = table_id (0=DC_Y, 1=AC_Y, 2=DC_C, 3=AC_C)
+ *                  -> flat 1024-entry table index is a SINGLE `tok & 0x3FFu`!
  *   bit  14      = 1 if restart marker (bits [2:0] = rst_num)
- *   bits [31:16] = extra_bits (right-aligned)
- * Look how clean Pass 2 becomes:
- *   ONE flat linear loop over `tokens[0..n_tokens]`!
- *   NO block boundaries, NO DC/AC state machine, NO zero skipping, NO clz!
- *   Just `table_id = (t >> 12) & 3; sym = t & 255; ...`!
+ *   bits [31:16] = extra_bits (right-aligned, 0 when xlen==0)
+ * Note: extra_len is always `sym & 15`, so Pass 2 pre-shifts `ehufco[s] << (s & 15)`
+ * and pre-adds `ehufsi[s] + (s & 15)` into `flat[1024]`, eliminating ALL per-token
+ * extra_len extraction and variable shifts!
  */
 typedef uint32_t fjpeg_tok_t;
 
 #define FJPEG_TOK_RST_FLAG (1u << 14)
-#define FJPEG_TOK_MAKE(tbl, sym, xlen, xbits) \
-    ((uint32_t)(sym) | ((uint32_t)(xlen) << 8) | ((uint32_t)(tbl) << 12) | ((uint32_t)(xbits) << 16))
+#define FJPEG_TOK_MAKE(tbl, sym, xbits) \
+    ((uint32_t)(sym) | ((uint32_t)(tbl) << 8) | ((uint32_t)(xbits) << 16))
 #define FJPEG_TOK_MAKE_RST(rst_num) \
     (FJPEG_TOK_RST_FLAG | ((uint32_t)(rst_num) & 7u))
 
@@ -215,11 +202,31 @@ void fjpeg_bw_emit_restart(fjpeg_bitwriter_t *bw, int rst_num);
 uint8_t *fjpeg_stuff_ff_scalar(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
 #if defined(__aarch64__) || defined(_M_ARM64)
 uint8_t *fjpeg_stuff_ff_neon(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
+void fjpeg_huff_batch_ycc_arm64(
+    const int16_t (*FJPEG_RESTRICT zz_y)[64], const uint64_t *FJPEG_RESTRICT nz_y,
+    const int16_t (*FJPEG_RESTRICT zz_c)[64], const uint64_t *FJPEG_RESTRICT nz_c,
+    int count, int y_per_mcu,
+    const fjpeg_huff_t *hdc_y, const fjpeg_huff_t *hac_y,
+    const fjpeg_huff_t *hdc_c, const fjpeg_huff_t *hac_c,
+    fjpeg_bitwriter_t *bw,
+    int *p_dc_y, int *p_dc_cb, int *p_dc_cr);
+void fjpeg_huff_batch_gray_arm64(
+    const int16_t (*FJPEG_RESTRICT zz_y)[64], const uint64_t *FJPEG_RESTRICT nz_y,
+    int count,
+    const fjpeg_huff_t *hdc_y, const fjpeg_huff_t *hac_y,
+    fjpeg_bitwriter_t *bw,
+    int *p_dc_y);
+size_t fjpeg_huff_emit_tokens_fast_arm64(
+    const fjpeg_tok_t *FJPEG_RESTRICT toks,
+    size_t n_quads,
+    const uint64_t flat[1024],
+    fjpeg_bitwriter_t *FJPEG_RESTRICT bw);
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 uint8_t *fjpeg_stuff_ff_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
 uint8_t *fjpeg_stuff_ff_avx512(uint8_t *FJPEG_RESTRICT dst, const uint8_t *FJPEG_RESTRICT src, size_t len);
 uint8_t *fjpeg_stuff_ff_shifted_avx2(uint8_t *FJPEG_RESTRICT dst, const uint8_t **p_src, const uint8_t *end, uint32_t s);
+uint8_t *fjpeg_stuff_ff_shifted_avx512(uint8_t *FJPEG_RESTRICT dst, const uint8_t **p_src, const uint8_t *end, uint32_t s);
 #if defined(__x86_64__) && !defined(_WIN32)
 void fjpeg_huff_batch_ycc_bmi2(
     const int16_t (*FJPEG_RESTRICT zz_y)[64], const uint64_t *FJPEG_RESTRICT nz_y,
@@ -235,6 +242,11 @@ void fjpeg_huff_batch_gray_bmi2(
     const fjpeg_huff_t *hdc_y, const fjpeg_huff_t *hac_y,
     fjpeg_bitwriter_t *bw,
     int *p_dc_y);
+size_t fjpeg_huff_emit_tokens_fast_bmi2(
+    const fjpeg_tok_t *FJPEG_RESTRICT toks,
+    size_t n_quads,
+    const uint64_t flat[1024],
+    fjpeg_bitwriter_t *FJPEG_RESTRICT bw);
 #endif
 #endif
 
