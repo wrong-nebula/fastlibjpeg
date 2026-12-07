@@ -3,3 +3,4 @@ build/
 *.jpg
 .DS_Store
 .auto/
+.pgo_data/
