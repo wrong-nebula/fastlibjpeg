@@ -135,6 +135,17 @@ typedef struct {
     int      isa; /* for choosing SIMD 0xFF stuffer */
 } fjpeg_bitwriter_t;
 
+/* Worst-case unstuffed Huffman bytes for one 8x8 block: DC (16-bit code + 11 extra bits)
+ * plus 63 AC coefficients (16-bit code + 10 extra bits each) = 1665 bits -> 209 bytes. */
+#define FJPEG_MAX_BLOCK_RAW_BYTES 209u
+/* Most blocks any backend encodes between two `raw_ptr >= raw_flush_limit` checks:
+ * one batch of 8 colour MCUs (<= 6 blocks each) or 32 grayscale blocks. */
+#define FJPEG_MAX_BLOCKS_PER_FLUSH_CHECK 48u
+/* Bytes reserved past `raw_flush_limit` in every raw (unstuffed) worker buffer. */
+#define FJPEG_RAW_SLACK 16384u
+_Static_assert(FJPEG_RAW_SLACK >= FJPEG_MAX_BLOCKS_PER_FLUSH_CHECK * FJPEG_MAX_BLOCK_RAW_BYTES + 64u,
+               "raw-mode slack must cover one full batch between flush checks");
+
 /* Compact token for 2-pass optimal Huffman encoding:
  * Each token is a uint32_t:
  *   bits [7:0]   = sym (0..255: DC cat, (run<<4)|cat, EOB=0x00, or ZRL=0xF0)
@@ -340,6 +351,7 @@ typedef struct {
     fjpeg_tok_t *tok_buf;
     size_t tok_cap;
     size_t n_toks;
+    int tok_oom;     /* Set when token-buffer growth failed; scan stopped early */
     int last_dc_y;
     int last_dc_cb;
     int last_dc_cr;

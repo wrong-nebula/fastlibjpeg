@@ -43,7 +43,7 @@ ifeq ($(UNAME_M),x86_64)
     LIB_OBJS += build/fjpeg_avx2.o build/fjpeg_avx512.o build/fjpeg_huff_x64.o
 endif
 
-.PHONY: all clean test bench pgo
+.PHONY: all clean test bench pgo test-security
 
 all: build/bench_jpeg build/test_exactness
 
@@ -104,3 +104,35 @@ pgo:
 
 clean:
 	rm -rf build $(PGO_DIR)
+
+# Security regression tests (Dec 2026 audit, F1-F4): ASan + UBSan build of the library.
+# fjpeg_core.c routes realloc through a test hook so allocation failure can be injected.
+SEC_DIR      := build/security
+# shift-base / pointer-overflow are excluded only for the known audit F9 items
+# (signed left shifts, NULL+0 in the zero-DRI stitch); any other finding aborts the run.
+SEC_FLAGS    := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+                -fno-sanitize=shift-base,pointer-overflow -fno-sanitize-recover=all
+SEC_ASM_OBJS := $(filter %_arm64.o %_x64.o,$(LIB_OBJS))
+SEC_C_OBJS   := $(patsubst build/%.o,$(SEC_DIR)/%.o,$(filter-out %_arm64.o %_x64.o,$(LIB_OBJS)))
+SEC_DEPS     := include/fjpeg.h src/fjpeg_internal.h src/fjpeg_huff_inline.h
+
+$(SEC_DIR):
+	mkdir -p $(SEC_DIR)
+
+$(SEC_DIR)/fjpeg_core.o: src/fjpeg_core.c $(SEC_DEPS) | $(SEC_DIR)
+	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) $(SEC_FLAGS) -Drealloc=fjpeg_test_realloc -c $< -o $@
+
+$(SEC_DIR)/fjpeg_avx2.o: src/fjpeg_avx2.c $(SEC_DEPS) | $(SEC_DIR)
+	$(CC) $(CFLAGS_BASE) $(SEC_FLAGS) -mavx2 -mbmi -mbmi2 -mmovbe -mfma -c $< -o $@
+
+$(SEC_DIR)/fjpeg_avx512.o: src/fjpeg_avx512.c $(SEC_DEPS) | $(SEC_DIR)
+	$(CC) $(CFLAGS_BASE) $(SEC_FLAGS) -mavx512f -mavx512bw -mavx512vl -mbmi -mbmi2 -mmovbe -mfma -c $< -o $@
+
+$(SEC_DIR)/%.o: src/%.c $(SEC_DEPS) | $(SEC_DIR)
+	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) $(SEC_FLAGS) -c $< -o $@
+
+$(SEC_DIR)/test_security: tests/security/test_security.c $(SEC_C_OBJS) $(SEC_ASM_OBJS) | $(SEC_DIR)
+	$(CC) $(CFLAGS_BASE) $(ARCH_FLAGS) $(SEC_FLAGS) $^ -o $@ -lm
+
+test-security: $(SEC_DIR)/test_security
+	./$(SEC_DIR)/test_security

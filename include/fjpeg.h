@@ -81,7 +81,12 @@ int fjpeg_isa_supported(fjpeg_isa_t isa);
 const char *fjpeg_isa_name(fjpeg_isa_t isa);
 
 /*
- * Conservative upper bound on output JPEG size for pre-allocation.
+ * Recommended output capacity for pre-allocation: 3 bytes per pixel per component
+ * over MCU-padded dimensions plus 64 KiB (about 9 B/px for 4:4:4, 6 for 4:2:2,
+ * 4.5 for 4:2:0, 3 for gray). This exceeds the largest unstuffed Huffman stream
+ * any 8-bit image can produce plus a 32% allowance for 0xFF byte stuffing, but it is
+ * not a proof: pathological content could still need more. fjpeg_encode() then
+ * returns -4 without writing past out_cap; retry with a larger buffer or reject.
  * Returns 0 if width/height are outside 1..65535 or subsamp is invalid.
  * When injecting custom markers, add `sum(marker.length + 4)` to the capacity.
  */
