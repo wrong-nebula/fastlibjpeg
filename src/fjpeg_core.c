@@ -412,69 +412,92 @@ void fjpeg_build_huff_table(fjpeg_huff_t *ht, const uint8_t bits[17], const uint
     }
 }
 
-/* Exact IJG jpeg_gen_optimal_table algorithm (Annex K Section K.2)
+/* IJG jpeg_gen_optimal_table algorithm (Annex K Section K.2)
  * Guarantees max code length <= 16 and avoids all-ones code via dummy symbol 256.
+ *
+ * Annex K's length-limiting step (Fig. K.3) is only valid when every code length is
+ * <= 32. A deeper tree needs >= 33 used symbols whose counts grow roughly like the
+ * Fibonacci numbers (~15M tokens in one table), which pixel content can produce.
+ * IJG aborts in that case; here the histogram is flattened (halved, keeping every used
+ * symbol non-zero) and the tree is rebuilt until it fits. This only changes the output
+ * for inputs where libjpeg would refuse to encode.
  */
 void fjpeg_gen_optimal_huff(fjpeg_huff_t *ht, const uint64_t freq_in[257]) {
-    uint64_t freq[257];
-    memcpy(freq, freq_in, sizeof(freq));
-    freq[256] = 1; /* Reserve all-1s codepoint per JPEG spec */
+    uint64_t base[257];
+    memcpy(base, freq_in, sizeof(base));
+    base[256] = 1; /* Reserve all-1s codepoint per JPEG spec */
 
     int codesize[257];
     int others[257];
-    for (int i = 0; i < 257; i++) {
-        codesize[i] = 0;
-        others[i] = -1;
-    }
-
     for (;;) {
-        int c1 = -1, c2 = -1;
-        uint64_t v1 = UINT64_MAX, v2 = UINT64_MAX;
-        for (int i = 0; i <= 256; i++) {
-            if (freq[i] && freq[i] <= v1) {
-                v1 = freq[i];
-                c1 = i;
-            }
+        uint64_t freq[257];
+        memcpy(freq, base, sizeof(freq));
+        for (int i = 0; i < 257; i++) {
+            codesize[i] = 0;
+            others[i] = -1;
         }
-        for (int i = 0; i <= 256; i++) {
-            if (freq[i] && freq[i] <= v2 && i != c1) {
-                v2 = freq[i];
-                c2 = i;
+
+        for (;;) {
+            int c1 = -1, c2 = -1;
+            uint64_t v1 = UINT64_MAX, v2 = UINT64_MAX;
+            for (int i = 0; i <= 256; i++) {
+                if (freq[i] && freq[i] <= v1) {
+                    v1 = freq[i];
+                    c1 = i;
+                }
             }
-        }
-        if (c2 < 0) break;
+            for (int i = 0; i <= 256; i++) {
+                if (freq[i] && freq[i] <= v2 && i != c1) {
+                    v2 = freq[i];
+                    c2 = i;
+                }
+            }
+            if (c2 < 0) break;
 
-        freq[c1] += freq[c2];
-        freq[c2] = 0;
+            freq[c1] += freq[c2];
+            freq[c2] = 0;
 
-        codesize[c1]++;
-        while (others[c1] >= 0) {
-            c1 = others[c1];
             codesize[c1]++;
-        }
-        others[c1] = c2;
-        codesize[c2]++;
-        while (others[c2] >= 0) {
-            c2 = others[c2];
+            while (others[c1] >= 0) {
+                c1 = others[c1];
+                codesize[c1]++;
+            }
+            others[c1] = c2;
             codesize[c2]++;
+            while (others[c2] >= 0) {
+                c2 = others[c2];
+                codesize[c2]++;
+            }
+        }
+
+        int max_cs = 0;
+        for (int i = 0; i <= 256; i++) {
+            if (codesize[i] > max_cs) max_cs = codesize[i];
+        }
+        if (max_cs <= 32) break;
+
+        /* Too deep: halve every count (rounding up so used symbols stay used) and rebuild.
+         * Each round shrinks the max/min count ratio; after at most 64 rounds all counts
+         * are 1 and the tree is balanced (depth <= 9). */
+        for (int i = 0; i < 256; i++) {
+            if (base[i]) base[i] = (base[i] >> 1) + (base[i] & 1u);
         }
     }
 
-    uint8_t bits_all[33];
+    int bits_all[33];
     memset(bits_all, 0, sizeof(bits_all));
     for (int i = 0; i <= 256; i++) {
-        if (codesize[i] > 0) {
-            int cs = codesize[i];
-            if (cs > 32) cs = 32;
-            bits_all[cs]++;
-        }
+        if (codesize[i] > 0) bits_all[codesize[i]]++;
     }
 
-    /* Limit code lengths to 16 bits (Annex K Fig K.3) */
+    /* Limit code lengths to 16 bits (Annex K Fig K.3). With all lengths <= 32 the
+     * deepest populated level always holds an even count and a shorter populated level
+     * always exists; the `j > 0` bound is defensive only. */
     for (int i = 32; i > 16; i--) {
         while (bits_all[i] > 0) {
             int j = i - 2;
-            while (bits_all[j] == 0) j--;
+            while (j > 0 && bits_all[j] == 0) j--;
+            if (j == 0) break;
             bits_all[i] -= 2;
             bits_all[i - 1]++;
             bits_all[j + 1] += 2;
@@ -487,7 +510,7 @@ void fjpeg_gen_optimal_huff(fjpeg_huff_t *ht, const uint64_t freq_in[257]) {
 
     uint8_t bits[17];
     bits[0] = 0;
-    for (int l = 1; l <= 16; l++) bits[l] = bits_all[l];
+    for (int l = 1; l <= 16; l++) bits[l] = (uint8_t)bits_all[l];
 
     uint8_t huffval[256];
     int p = 0;
@@ -572,10 +595,30 @@ size_t fjpeg_max_output_size(int width, int height, fjpeg_subsamp_t subsamp) {
     if (subsamp < FJPEG_SUBSAMP_420 || subsamp > FJPEG_SUBSAMP_GRAY) {
         return 0;
     }
-    size_t npix = (size_t)width * (size_t)height;
-    size_t mult = (subsamp == FJPEG_SUBSAMP_GRAY) ? 2u : 4u;
-    if (npix > (SIZE_MAX - 65536u) / mult) return 0;
-    return npix * mult + 65536u;
+    /* Per 8x8 block, over MCU-padded dimensions:
+     *   - Unstuffed Huffman data is energy-limited. The FDCT is orthonormal, so the
+     *     squared AC coefficients of one block sum to at most 64 * 128^2 = 2^20; the
+     *     costliest mix that fits is 63 size-8 coefficients (Annex K: 10-bit code +
+     *     8 extra bits) plus a 20-bit DC, about 145 bytes. Quantisers are >= 1 and
+     *     optimal tables never cost more than the Annex K ones for the same data.
+     *   - 0xFF byte stuffing can add up to one byte per output byte.
+     * 192 bytes/block (3 bytes per pixel per component) covers the energy limit plus a
+     * 32% stuffing allowance; measured worst cases (noise, hill-climbed tiles) stay
+     * below 2 bytes per pixel per component. Content that defeats this still fails
+     * safely with -4. */
+    int mcu_w, mcu_h, blocks_per_mcu;
+    switch (subsamp) {
+        case FJPEG_SUBSAMP_420: mcu_w = 16; mcu_h = 16; blocks_per_mcu = 6; break;
+        case FJPEG_SUBSAMP_422: mcu_w = 16; mcu_h = 8;  blocks_per_mcu = 4; break;
+        case FJPEG_SUBSAMP_444: mcu_w = 8;  mcu_h = 8;  blocks_per_mcu = 3; break;
+        default:                mcu_w = 8;  mcu_h = 8;  blocks_per_mcu = 1; break;
+    }
+    size_t mcus_x = ((size_t)width + (size_t)mcu_w - 1u) / (size_t)mcu_w;
+    size_t mcus_y = ((size_t)height + (size_t)mcu_h - 1u) / (size_t)mcu_h;
+    size_t blocks = mcus_x * mcus_y * (size_t)blocks_per_mcu; /* <= 4096*8192*6, fits 32-bit */
+    const size_t bytes_per_block = 192u;
+    if (blocks > (SIZE_MAX - 65536u) / bytes_per_block) return 0;
+    return blocks * bytes_per_block + 65536u;
 }
 
 void fjpeg_get_last_profile(const fjpeg_ctx_t *ctx, fjpeg_profile_t *prof) {
@@ -873,7 +916,10 @@ void fjpeg_encode_scan_scalar(fjpeg_scan_state_t *st) {
             /* Worst case per MCU row: mcus_x * (6 blocks * 65 tokens + 1 restart) */
             size_t need = used + (size_t)mcus_x * (6u * 66u + 1u) + 16u;
             if (need > st->tok_cap) {
-                fjpeg_scan_ensure_tok(st, need);
+                if (FJPEG_UNLIKELY(fjpeg_scan_ensure_tok(st, need) != 0)) {
+                    st->tok_oom = 1; /* realloc failed: stop before writing past tok_cap (F4) */
+                    break;
+                }
                 tok_ptr = st->tok_buf + used;
             }
         }
@@ -1702,7 +1748,7 @@ int fjpeg_encode(
                         if (r1 > mcus_y) r1 = mcus_y;
                         int slice_h = (r1 - r0) * mcu_h;
                         if (slice_h > height) slice_h = height;
-                        size_t need_cap = fjpeg_max_output_size(width, slice_h, ss) + 4096u;
+                        size_t need_cap = fjpeg_max_output_size(width, slice_h, ss) + FJPEG_RAW_SLACK;
                         if (w->out_cap < need_cap) {
                             uint8_t *nb = (uint8_t *)realloc(w->out_buf, need_cap);
                             if (!nb) { alloc_ok = 0; break; }
@@ -1722,7 +1768,7 @@ int fjpeg_encode(
                             w->bw.bits = 0;
                             w->bw.raw_base = w->out_buf;
                             w->bw.raw_ptr = w->out_buf;
-                            w->bw.raw_flush_limit = w->out_buf + w->out_cap - 64u;
+                            w->bw.raw_flush_limit = w->out_buf + w->out_cap - FJPEG_RAW_SLACK;
                             w->bw.out_ptr = NULL;
                             w->bw.out_end = NULL;
                             w->bw.overflow = 0;
@@ -1845,7 +1891,7 @@ int fjpeg_encode(
                         }
                         int slice_h = (r1 - r0) * mcu_h;
                         if (slice_h > height) slice_h = height;
-                        size_t need_cap = fjpeg_max_output_size(width, slice_h, ss) + 4096u;
+                        size_t need_cap = fjpeg_max_output_size(width, slice_h, ss) + FJPEG_RAW_SLACK;
                         if (w->out_cap < need_cap) {
                             uint8_t *nb = (uint8_t *)realloc(w->out_buf, need_cap);
                             if (!nb) { alloc_ok = 0; break; }
@@ -1876,6 +1922,11 @@ int fjpeg_encode(
                         ctx->tok_buf = st.tok_buf;
                         ctx->tok_cap = st.tok_cap;
                         mt_pool_join(pool);
+
+                        if (st.tok_oom) return -3;
+                        for (int t = 1; t < nthreads; t++) {
+                            if (pool->workers[t].st.tok_oom) return -3;
+                        }
 
                         /* When rst_interval == 0, fix up the 1..3 boundary DC tokens at each slice start! */
                         if (rst_interval == 0) {
@@ -1984,7 +2035,7 @@ int fjpeg_encode(
                                 w->bw.bits = 0;
                                 w->bw.raw_base = w->out_buf;
                                 w->bw.raw_ptr = w->out_buf;
-                                w->bw.raw_flush_limit = w->out_buf + w->out_cap - 64u;
+                                w->bw.raw_flush_limit = w->out_buf + w->out_cap - FJPEG_RAW_SLACK;
                                 w->bw.out_ptr = NULL;
                                 w->bw.out_end = NULL;
                                 w->bw.overflow = 0;
@@ -2023,6 +2074,7 @@ int fjpeg_encode(
         run_scan_isa(isa, &st);
         ctx->tok_buf = st.tok_buf;
         ctx->tok_cap = st.tok_cap;
+        if (st.tok_oom) return -3;
 
         fjpeg_huff_t opt_dc_y, opt_ac_y, opt_dc_c, opt_ac_c;
         fjpeg_gen_optimal_huff(&opt_dc_y, st.freq_dc_y);

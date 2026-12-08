@@ -1296,7 +1296,10 @@ void fjpeg_encode_scan_neon(fjpeg_scan_state_t *st) {
             size_t used = (size_t)(tok_ptr - st->tok_buf);
             size_t need = used + (size_t)mcus_x * (6u * 66u + 1u) + 16u;
             if (need > st->tok_cap) {
-                fjpeg_scan_ensure_tok(st, need);
+                if (FJPEG_UNLIKELY(fjpeg_scan_ensure_tok(st, need) != 0)) {
+                    st->tok_oom = 1; /* realloc failed: stop before writing past tok_cap (F4) */
+                    break;
+                }
                 tok_ptr = st->tok_buf + used;
             }
         }
